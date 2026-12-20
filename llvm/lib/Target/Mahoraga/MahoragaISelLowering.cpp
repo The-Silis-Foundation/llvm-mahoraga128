@@ -66,6 +66,9 @@ MahoragaTargetLowering::MahoragaTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SMUL_LOHI, MVT::i64, Expand);
   setOperationAction(ISD::UMUL_LOHI, MVT::i64, Expand);
   setOperationAction(ISD::VASTART, MVT::Other, Custom);
+  setOperationAction(ISD::DYNAMIC_STACKALLOC, MVT::i64, Custom);
+  setOperationAction(ISD::STACKSAVE, MVT::Other, Custom);
+  setOperationAction(ISD::STACKRESTORE, MVT::Other, Custom);
   setOperationAction(ISD::VAARG, MVT::Other, Expand);
   setOperationAction(ISD::VACOPY, MVT::Other, Expand);
   setOperationAction(ISD::VAEND, MVT::Other, Expand);
@@ -85,6 +88,27 @@ SDValue MahoragaTargetLowering::LowerOperation(SDValue Op,
                                                SelectionDAG &DAG) const {
   SDLoc DL(Op);
   switch (Op.getOpcode()) {
+  case ISD::STACKSAVE: {
+    SDValue Chain = Op.getOperand(0);
+    return DAG.getCopyFromReg(Chain, DL, Mahoraga::R2, MVT::i64);
+  }
+  case ISD::STACKRESTORE: {
+    SDValue Chain = Op.getOperand(0);
+    SDValue Val = Op.getOperand(1);
+    return DAG.getCopyToReg(Chain, DL, Mahoraga::R2, Val);
+  }
+  case ISD::DYNAMIC_STACKALLOC: {
+    SDValue Chain = Op.getOperand(0);
+    SDValue Size = Op.getOperand(1);
+    SDValue SP = DAG.getCopyFromReg(Chain, DL, Mahoraga::R2, MVT::i64);
+    Chain = SP.getValue(1);
+    SDValue NewSP = DAG.getNode(ISD::SUB, DL, MVT::i64, SP, Size);
+    // Keep stack 16-byte aligned.
+    NewSP = DAG.getNode(ISD::AND, DL, MVT::i64, NewSP,
+                        DAG.getConstant(-16ULL, DL, MVT::i64));
+    Chain = DAG.getCopyToReg(Chain, DL, Mahoraga::R2, NewSP);
+    return DAG.getMergeValues({NewSP, Chain}, DL);
+  }
   case ISD::GlobalAddress: {
     auto *GA = cast<GlobalAddressSDNode>(Op);
     SDValue T = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i64,
