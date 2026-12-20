@@ -30,20 +30,22 @@ MahoragaTargetLowering::MahoragaTargetLowering(const TargetMachine &TM,
   setBooleanContents(ZeroOrOneBooleanContent);
 
   // Hardware has no mandatory DIV/REM in mahoraga64-base -> custom libcall lowering.
-  for (MVT VT : {MVT::i32, MVT::i64}) {
-    setOperationAction(ISD::SDIV, VT, Custom);
-    setOperationAction(ISD::UDIV, VT, Custom);
-    setOperationAction(ISD::SREM, VT, Custom);
-    setOperationAction(ISD::UREM, VT, Custom);
-    setOperationAction(ISD::SDIVREM, VT, Expand);
-    setOperationAction(ISD::UDIVREM, VT, Expand);
-  }
+  setOperationAction(ISD::SDIV, MVT::i64, Custom);
+  setOperationAction(ISD::UDIV, MVT::i64, Custom);
+  setOperationAction(ISD::SREM, MVT::i64, Custom);
+  setOperationAction(ISD::UREM, MVT::i64, Custom);
+  setOperationAction(ISD::SDIVREM, MVT::i64, Expand);
+  setOperationAction(ISD::UDIVREM, MVT::i64, Expand);
+  setOperationAction(ISD::SDIVREM, MVT::i32, Expand);
+  setOperationAction(ISD::UDIVREM, MVT::i32, Expand);
 
   setOperationAction(ISD::GlobalAddress, MVT::i64, Custom);
+  setOperationAction(ISD::BlockAddress, MVT::i64, Custom);
   setOperationAction(ISD::ConstantPool, MVT::i64, Custom);
   setOperationAction(ISD::ExternalSymbol, MVT::i64, Custom);
   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
   setOperationAction(ISD::BRIND, MVT::Other, Expand);
+  setOperationAction(ISD::BRCOND, MVT::Other, Expand);
   setOperationAction(ISD::SELECT, MVT::i64, Expand);
   setOperationAction(ISD::SELECT_CC, MVT::i64, Legal);
   setOperationAction(ISD::SETCC, MVT::i64, Legal);
@@ -86,6 +88,12 @@ SDValue MahoragaTargetLowering::LowerOperation(SDValue Op,
     auto *GA = cast<GlobalAddressSDNode>(Op);
     SDValue T = DAG.getTargetGlobalAddress(GA->getGlobal(), DL, MVT::i64,
                                            GA->getOffset());
+    return DAG.getNode(MahoragaISD::GA_WRAP, DL, MVT::i64, T);
+  }
+  case ISD::BlockAddress: {
+    auto *BA = cast<BlockAddressSDNode>(Op);
+    SDValue T = DAG.getTargetBlockAddress(BA->getBlockAddress(), MVT::i64,
+                                          BA->getOffset());
     return DAG.getNode(MahoragaISD::GA_WRAP, DL, MVT::i64, T);
   }
   case ISD::ConstantPool: {

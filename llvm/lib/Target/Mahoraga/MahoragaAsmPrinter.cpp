@@ -193,10 +193,12 @@ class MahoragaAsmPrinter : public AsmPrinter {
       Sym = GetExternalSymbolSymbol(MO.getSymbolName());
     else if (MO.isCPI())
       Sym = GetCPISymbol(MO.getIndex());
+    else if (MO.isBlockAddress())
+      Sym = GetBlockAddressSymbol(MO.getBlockAddress());
     else if (MO.isMBB())
       Sym = MO.getMBB()->getSymbol();
     const MCExpr *E = MCSymbolRefExpr::create(Sym, OutContext);
-    if (MO.isGlobal() && MO.getOffset() != 0)
+    if ((MO.isGlobal() || MO.isBlockAddress()) && MO.getOffset() != 0)
       E = MCBinaryExpr::createAdd(
           E, MCConstantExpr::create(MO.getOffset(), OutContext), OutContext);
     return E;

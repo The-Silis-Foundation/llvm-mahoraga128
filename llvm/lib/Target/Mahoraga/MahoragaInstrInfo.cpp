@@ -50,3 +50,18 @@ void MahoragaInstrInfo::loadRegFromStackSlot(
       .addFrameIndex(FrameIndex)
       .addImm(0);
 }
+
+unsigned MahoragaInstrInfo::insertBranch(MachineBasicBlock &MBB,
+                                         MachineBasicBlock *TBB,
+                                         MachineBasicBlock *FBB,
+                                         ArrayRef<MachineOperand> Cond,
+                                         const DebugLoc &DL,
+                                         int *BytesAdded) const {
+  assert(TBB && "insertBranch must not be told to insert a fallthrough");
+  assert(Cond.empty() && "Conditional insertBranch not implemented");
+  assert(!FBB && "Two-way insertBranch requires Cond");
+  BuildMI(&MBB, DL, get(Mahoraga::P_BR)).addMBB(TBB);
+  if (BytesAdded)
+    *BytesAdded = 8;
+  return 1;
+}

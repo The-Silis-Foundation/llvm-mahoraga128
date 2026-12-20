@@ -54,6 +54,13 @@ public:
   bool isOffsetFoldingLegal(const GlobalAddressSDNode *GA) const override {
     return false;
   }
+
+  EVT getSetCCResultType(const DataLayout &DL, LLVMContext &Context,
+                         EVT VT) const override {
+    if (!VT.isVector())
+      return MVT::i64;
+    return VT.changeVectorElementTypeToInteger();
+  }
 };
 
 } // namespace llvm

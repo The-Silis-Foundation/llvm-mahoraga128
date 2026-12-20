@@ -169,6 +169,9 @@ def : Pat<(i64 (extloadi16 GPR:$addr)), (P_LD_HU GPR:$addr, 0)>;
 def : Pat<(i64 (sextloadi8 GPR:$addr)), (P_LD_B GPR:$addr, 0)>;
 def : Pat<(i64 (zextloadi8 GPR:$addr)), (P_LD_BU GPR:$addr, 0)>;
 def : Pat<(i64 (extloadi8 GPR:$addr)), (P_LD_BU GPR:$addr, 0)>;
+def : Pat<(i64 (zextloadi1 GPR:$addr)), (P_LD_BU GPR:$addr, 0)>;
+def : Pat<(i64 (extloadi1 GPR:$addr)), (P_LD_BU GPR:$addr, 0)>;
+def : Pat<(i64 (sextloadi1 GPR:$addr)), (P_LD_BU GPR:$addr, 0)>;
 
 def : Pat<(store i64:$val, GPR:$addr), (P_ST_D GPR:$val, GPR:$addr, 0)>;
 def : Pat<(truncstorei32 i64:$val, GPR:$addr), (P_ST_W GPR:$val, GPR:$addr, 0)>;
@@ -178,3 +181,4 @@ def : Pat<(truncstorei8  i64:$val, GPR:$addr), (P_ST_B GPR:$val, GPR:$addr, 0)>;
 def : Pat<(MahoragaCallNode texternalsym:$sym), (P_CALL texternalsym:$sym)>;
 def : Pat<(MahoragaGaWrap tconstpool:$cp), (P_LGA tconstpool:$cp)>;
 def : Pat<(MahoragaGaWrap texternalsym:$sym), (P_LGA texternalsym:$sym)>;
+def : Pat<(MahoragaGaWrap tblockaddress:$ba), (P_LGA tblockaddress:$ba)>;
