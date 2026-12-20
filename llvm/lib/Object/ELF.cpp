@@ -181,6 +181,13 @@ StringRef llvm::object::getELFRelocationTypeName(uint32_t Machine,
       break;
     }
     break;
+  case ELF::EM_MAHORAGA:
+    switch (Type) {
+#include "llvm/BinaryFormat/ELFRelocs/Mahoraga.def"
+    default:
+      break;
+    }
+    break;
   case ELF::EM_XTENSA:
     switch (Type) {
 #include "llvm/BinaryFormat/ELFRelocs/Xtensa.def"

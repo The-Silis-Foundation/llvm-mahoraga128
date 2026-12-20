@@ -64,6 +64,7 @@ public:
     hexagon,     // Hexagon: hexagon
     loongarch32, // LoongArch (32-bit): loongarch32
     loongarch64, // LoongArch (64-bit): loongarch64
+    mahoraga64,  // Mahoraga TTA-SWAR (64-bit): mahoraga64
     m68k,        // M68k: Motorola 680x0 family
     mips,        // MIPS: mips, mipsallegrex, mipsr6
     mipsel,      // MIPSEL: mipsel, mipsallegrexe, mipsr6el
@@ -1132,6 +1133,9 @@ public:
 
   /// Tests whether the target is 64-bit LoongArch.
   bool isLoongArch64() const { return getArch() == Triple::loongarch64; }
+
+  /// Tests whether the target is Mahoraga 64-bit.
+  bool isMahoraga64() const { return getArch() == Triple::mahoraga64; }
 
   /// Tests whether the target is LoongArch (32- and 64-bit).
   bool isLoongArch() const { return isLoongArch32() || isLoongArch64(); }

@@ -81,6 +81,8 @@ StringRef Triple::getArchTypeName(ArchType Kind) {
     return "loongarch32";
   case loongarch64:
     return "loongarch64";
+  case mahoraga64:
+    return "mahoraga64";
   case m68k:
     return "m68k";
   case mips64:
@@ -377,6 +379,8 @@ StringRef Triple::getArchTypePrefix(ArchType Kind) {
   case loongarch32:
   case loongarch64:
     return "loongarch";
+  case mahoraga64:
+    return "mahoraga";
 
   case pisa:
     return "pisa";
@@ -540,6 +544,7 @@ Triple::ArchType Triple::getArchTypeForLLVMName(StringRef Name) {
       .Case("csky", csky)
       .Case("loongarch32", loongarch32)
       .Case("loongarch64", loongarch64)
+      .Case("mahoraga64", mahoraga64)
       .Case("dxil", dxil)
       .Case("xtensa", xtensa)
       .Default(UnknownArch);
@@ -694,6 +699,7 @@ Triple::ArchType Triple::parseArch(StringRef ArchName) {
           .Case("csky", Triple::csky)
           .Case("loongarch32", Triple::loongarch32)
           .Case("loongarch64", Triple::loongarch64)
+          .Case("mahoraga64", Triple::mahoraga64)
           .Cases({"dxil", "dxilv1.0", "dxilv1.1", "dxilv1.2", "dxilv1.3",
                   "dxilv1.4", "dxilv1.5", "dxilv1.6", "dxilv1.7", "dxilv1.8",
                   "dxilv1.9", "dxilv1.10"},
@@ -1006,6 +1012,7 @@ static Triple::ObjectFormatType getDefaultFormat(const Triple &T) {
   case Triple::lanai:
   case Triple::loongarch32:
   case Triple::loongarch64:
+  case Triple::mahoraga64:
   case Triple::m68k:
   case Triple::mips64:
   case Triple::mips64el:
@@ -1820,6 +1827,7 @@ unsigned Triple::getArchPointerBitWidth(llvm::Triple::ArchType Arch) {
   case llvm::Triple::bpfel:
   case llvm::Triple::hsail64:
   case llvm::Triple::loongarch64:
+  case llvm::Triple::mahoraga64:
   case llvm::Triple::mips64:
   case llvm::Triple::mips64el:
   case llvm::Triple::nvptx64:
@@ -2026,6 +2034,7 @@ Triple Triple::get64BitArchVariant() const {
   case Triple::bpfel:
   case Triple::hsail64:
   case Triple::loongarch64:
+  case Triple::mahoraga64:
   case Triple::mips64:
   case Triple::mips64el:
   case Triple::nvptx64:
@@ -2138,6 +2147,7 @@ Triple Triple::getBigEndianArchVariant() const {
   case Triple::kalimba:
   case Triple::loongarch32:
   case Triple::loongarch64:
+  case Triple::mahoraga64:
   case Triple::msp430:
   case Triple::nanomips:
   case Triple::nvptx64:
@@ -2279,6 +2289,7 @@ bool Triple::isLittleEndian() const {
   case Triple::kalimba:
   case Triple::loongarch32:
   case Triple::loongarch64:
+  case Triple::mahoraga64:
   case Triple::mips64el:
   case Triple::mipsel:
   case Triple::msp430:
@@ -2698,6 +2709,7 @@ LongDoubleFormat Triple::getDefaultLongDoubleFormat() const {
   switch (getArch()) {
   case loongarch32:
   case loongarch64:
+  case mahoraga64:
   case riscv32:
   case riscv64:
   case riscv32be:

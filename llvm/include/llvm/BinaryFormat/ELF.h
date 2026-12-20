@@ -897,6 +897,19 @@ enum {
 #include "ELFRelocs/LoongArch.def"
 };
 
+// Mahoraga Specific e_flags (docs/abi_mahoraga64.md)
+enum : unsigned {
+  EF_MAHORAGA_B64        = 0x0001,
+  EF_MAHORAGA_B128       = 0x0002,
+  EF_MAHORAGA_SOFT_FP    = 0x0004,
+  EF_MAHORAGA_NO_ATOMICS = 0x0008,
+};
+
+// ELF Relocation types for Mahoraga
+enum {
+#include "ELFRelocs/Mahoraga.def"
+};
+
 // Xtensa specific e_flags
 enum : unsigned {
   // Four-bit Xtensa machine type mask.
