@@ -65,6 +65,29 @@ bool MahoragaFrameLowering::restoreCalleeSavedRegisters(
   return true;
 }
 
+bool MahoragaFrameLowering::hasReservedCallFrame(
+    const MachineFunction &MF) const {
+  return !MF.getFrameInfo().hasVarSizedObjects();
+}
+
+MachineBasicBlock::iterator MahoragaFrameLowering::eliminateCallFramePseudoInstr(
+    MachineFunction &MF, MachineBasicBlock &MBB,
+    MachineBasicBlock::iterator MI) const {
+  if (!hasReservedCallFrame(MF)) {
+    int64_t Amount = MI->getOperand(0).getImm();
+    if (Amount != 0) {
+      if (MI->getOpcode() == Mahoraga::ADJCALLSTACKDOWN)
+        Amount = -Amount;
+      const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+      BuildMI(MBB, MI, MI->getDebugLoc(), TII.get(Mahoraga::P_ADDI),
+              Mahoraga::R2)
+          .addReg(Mahoraga::R2)
+          .addImm(Amount);
+    }
+  }
+  return MBB.erase(MI);
+}
+
 StackOffset
 MahoragaFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
                                               Register &FrameReg) const {
