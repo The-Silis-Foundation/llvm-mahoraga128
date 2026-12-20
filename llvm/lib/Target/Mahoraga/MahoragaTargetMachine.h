@@ -9,6 +9,7 @@
 #ifndef LLVM_LIB_TARGET_MAHORAGA_MAHORAGATARGETMACHINE_H
 #define LLVM_LIB_TARGET_MAHORAGA_MAHORAGATARGETMACHINE_H
 
+#include "MahoragaMachineFunctionInfo.h"
 #include "MahoragaSubtarget.h"
 #include "llvm/CodeGen/CodeGenTargetMachineImpl.h"
 #include <optional>
@@ -34,6 +35,13 @@ public:
 
   TargetLoweringObjectFile *getObjFileLowering() const override {
     return TLOF.get();
+  }
+
+  MachineFunctionInfo *
+  createMachineFunctionInfo(BumpPtrAllocator &Allocator, const Function &F,
+                            const TargetSubtargetInfo *STI) const override {
+    return MahoragaFunctionInfo::create<MahoragaFunctionInfo>(Allocator, F,
+                                                                STI);
   }
 };
 

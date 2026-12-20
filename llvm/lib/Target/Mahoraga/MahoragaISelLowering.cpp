@@ -8,6 +8,7 @@
 
 #include "MahoragaISelLowering.h"
 #include "Mahoraga.h"
+#include "MahoragaMachineFunctionInfo.h"
 #include "MahoragaSubtarget.h"
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
@@ -128,9 +129,8 @@ SDValue MahoragaTargetLowering::LowerOperation(SDValue Op,
   }
   case ISD::VASTART: {
     MachineFunction &MF = DAG.getMachineFunction();
-    // Use the dedicated varargs save area allocated at the start of the frame.
-    int VarArgsFI = MF.getFrameInfo().getObjectIndexBegin();
-    SDValue Base = DAG.getFrameIndex(VarArgsFI, MVT::i64);
+    auto *MFI = MF.getInfo<MahoragaFunctionInfo>();
+    SDValue Base = DAG.getFrameIndex(MFI->getVarArgsFrameIndex(), MVT::i64);
     return DAG.getStore(Op.getOperand(0), DL, Base, Op.getOperand(1),
                         MachinePointerInfo());
   }
@@ -176,16 +176,21 @@ SDValue MahoragaTargetLowering::LowerFormalArguments(
       InVals.push_back(L);
     }
   }
-  // If variadic, spill any unallocated arg regs (a0..a7) into a contiguous stack
-  // save area so void*-based va_list / va_arg walks consecutive 8-byte slots.
+  // If variadic, spill any unallocated arg regs (a0..a7) immediately below the
+  // incoming stack arguments (offset 0) so void*-based va_list / va_arg walks
+  // register args and stack overflow args as one contiguous 8-byte array.
   if (IsVarArg) {
     static const MCPhysReg ArgRegs[] = {
         Mahoraga::R10, Mahoraga::R11, Mahoraga::R12, Mahoraga::R13,
         Mahoraga::R14, Mahoraga::R15, Mahoraga::R16, Mahoraga::R17};
+    auto *MHFI = MF.getInfo<MahoragaFunctionInfo>();
     unsigned FirstUnalloc = CCInfo.getFirstUnallocated(ArgRegs);
     unsigned NumSave = 8 - FirstUnalloc;
     if (NumSave > 0) {
-      int VAFI = MFI.CreateStackObject(NumSave * 8, Align(8), false);
+      int64_t SaveSize = static_cast<int64_t>(NumSave * 8);
+      int VAFI = MFI.CreateFixedObject(SaveSize, -SaveSize, true);
+      MHFI->setVarArgsFrameIndex(VAFI);
+      MHFI->setVarArgsSaveSize(static_cast<unsigned>(SaveSize));
       SmallVector<SDValue, 8> Stores;
       for (unsigned i = 0; i < NumSave; ++i) {
         Register VReg = MRI.createVirtualRegister(&Mahoraga::GPRRegClass);
@@ -194,10 +199,15 @@ SDValue MahoragaTargetLowering::LowerFormalArguments(
         SDValue Ptr = DAG.getNode(
             ISD::ADD, DL, MVT::i64, DAG.getFrameIndex(VAFI, MVT::i64),
             DAG.getConstant(i * 8, DL, MVT::i64));
-        Stores.push_back(
-            DAG.getStore(Chain, DL, Val, Ptr, MachinePointerInfo()));
+        Stores.push_back(DAG.getStore(
+            Chain, DL, Val, Ptr,
+            MachinePointerInfo::getFixedStack(MF, VAFI, i * 8)));
       }
       Chain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Stores);
+    } else {
+      int VAFI = MFI.CreateFixedObject(8, CCInfo.getStackSize(), true);
+      MHFI->setVarArgsFrameIndex(VAFI);
+      MHFI->setVarArgsSaveSize(0);
     }
   }
   return Chain;
