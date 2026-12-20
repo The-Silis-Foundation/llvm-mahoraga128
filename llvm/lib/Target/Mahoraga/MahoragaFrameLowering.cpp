@@ -27,19 +27,23 @@ void MahoragaFrameLowering::determineCalleeSaves(MachineFunction &MF,
                                                  BitVector &SavedRegs,
                                                  RegScavenger *RS) const {
   TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
-  // ra (r1) and s0/fp (r8) are saved/restored explicitly in prologue/epilogue.
+  // ra (r1) is saved/restored explicitly in prologue/epilogue.
+  // s0/fp (r8) is only saved explicitly when hasFP(MF) is true.
   SavedRegs.reset(Mahoraga::R1);
-  SavedRegs.reset(Mahoraga::R8);
+  if (hasFP(MF))
+    SavedRegs.reset(Mahoraga::R8);
 }
 
 bool MahoragaFrameLowering::spillCalleeSavedRegisters(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
     ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
-  const TargetInstrInfo &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
+  const MachineFunction &MF = *MBB.getParent();
+  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  bool SaveFP = hasFP(MF);
   DebugLoc DL = MI != MBB.end() ? MI->getDebugLoc() : DebugLoc();
   for (const auto &CS : CSI) {
     Register Reg = CS.getReg();
-    if (Reg == Mahoraga::R1 || Reg == Mahoraga::R8)
+    if (Reg == Mahoraga::R1 || (Reg == Mahoraga::R8 && SaveFP))
       continue;
     BuildMI(MBB, MI, DL, TII.get(Mahoraga::P_ST_D))
         .addReg(Reg, getKillRegState(true))
@@ -52,11 +56,13 @@ bool MahoragaFrameLowering::spillCalleeSavedRegisters(
 bool MahoragaFrameLowering::restoreCalleeSavedRegisters(
     MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
     MutableArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
-  const TargetInstrInfo &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
+  const MachineFunction &MF = *MBB.getParent();
+  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  bool SaveFP = hasFP(MF);
   DebugLoc DL = MI != MBB.end() ? MI->getDebugLoc() : DebugLoc();
   for (const auto &CS : reverse(CSI)) {
     Register Reg = CS.getReg();
-    if (Reg == Mahoraga::R1 || Reg == Mahoraga::R8)
+    if (Reg == Mahoraga::R1 || (Reg == Mahoraga::R8 && SaveFP))
       continue;
     BuildMI(MBB, MI, DL, TII.get(Mahoraga::P_LD_D), Reg)
         .addFrameIndex(CS.getFrameIdx())
