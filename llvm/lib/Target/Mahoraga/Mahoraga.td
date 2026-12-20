@@ -10,6 +10,7 @@ include "llvm/Target/Target.td"
 
 include "MahoragaRegisterInfo.td"
 defm : RemapAllTargetPseudoPointerOperands<GPR>;
+include "MahoragaCallingConv.td"
 include "MahoragaInstrInfo.td"
 
 def MahoragaInstrInfo : InstrInfo;

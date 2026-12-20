@@ -24,6 +24,7 @@
 #include "Targets/Hexagon.h"
 #include "Targets/Lanai.h"
 #include "Targets/LoongArch.h"
+#include "Targets/Mahoraga.h"
 #include "Targets/M68k.h"
 #include "Targets/MSP430.h"
 #include "Targets/Mips.h"
@@ -817,6 +818,15 @@ std::unique_ptr<TargetInfo> AllocateTarget(const llvm::Triple &Triple,
     default:
       return std::make_unique<LoongArch32TargetInfo>(Triple, Opts);
     }
+  case llvm::Triple::mahoraga64:
+    switch (os) {
+    case llvm::Triple::Linux:
+      return std::make_unique<LinuxTargetInfo<Mahoraga64TargetInfo>>(Triple,
+                                                                     Opts);
+    default:
+      return std::make_unique<Mahoraga64TargetInfo>(Triple, Opts);
+    }
+
   case llvm::Triple::loongarch64:
     switch (os) {
     case llvm::Triple::Linux:

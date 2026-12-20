@@ -583,6 +583,8 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
     return computeSPIRVDataLayout(*this);
   case Triple::pisa:
     return computePISADataLayout(*this);
+  case Triple::mahoraga64:
+    return "e-m:e-p:64:64-i64:64-i128:128-n64-S128";
   case Triple::lanai:
     return computeLanaiDataLayout();
   case Triple::wasm32:
