@@ -168,6 +168,11 @@ void MahoragaFrameLowering::emitEpilogue(MachineFunction &MF,
   bool NeedsFP = hasFP(MF);
   if (StackSize > 0) {
     if (NeedsFP) {
+      // Restore sp from fp before popping saved fp/ra (critical for
+      // DYNAMIC_STACKALLOC / VLA / alloca functions where sp moved).
+      BuildMI(MBB, MBBI, DL, TII.get(Mahoraga::P_ADDI), Mahoraga::R2)
+          .addReg(Mahoraga::R8)
+          .addImm(-static_cast<int64_t>(StackSize));
       int64_t FPOff =
           static_cast<int64_t>(StackSize - VASave) - (NeedsRA ? 16 : 8);
       BuildMI(MBB, MBBI, DL, TII.get(Mahoraga::P_LD_D), Mahoraga::R8)
