@@ -120,12 +120,14 @@ let mayStore = 1 in {
 
 // Atomic LR.D / SC.D (for Linux spinlocks & musl atomics)
 let mayLoad = 1, mayStore = 1 in {
-  def P_ATOMIC_SWAP_D : MPseudo<(outs GPR:$rd), (ins GPR:$addr, GPR:$val),
-                                "amoswap.d $rd, $val, ($addr)">;
-  def P_ATOMIC_ADD_D  : MPseudo<(outs GPR:$rd), (ins GPR:$addr, GPR:$val),
-                                "amoadd.d $rd, $val, ($addr)">;
-  def P_ATOMIC_CAS_D  : MPseudo<(outs GPR:$rd), (ins GPR:$addr, GPR:$cmp, GPR:$swap),
-                                "cas.d $rd, $cmp, $swap, ($addr)">;
+  let Constraints = "@earlyclobber $rd" in {
+    def P_ATOMIC_SWAP_D : MPseudo<(outs GPR:$rd), (ins GPR:$addr, GPR:$val),
+                                  "amoswap.d $rd, $val, ($addr)">;
+    def P_ATOMIC_ADD_D  : MPseudo<(outs GPR:$rd), (ins GPR:$addr, GPR:$val),
+                                  "amoadd.d $rd, $val, ($addr)">;
+    def P_ATOMIC_CAS_D  : MPseudo<(outs GPR:$rd), (ins GPR:$addr, GPR:$cmp, GPR:$swap),
+                                  "cas.d $rd, $cmp, $swap, ($addr)">;
+  }
 }
 
 // Comparisons & Select (cond code encoded as i64 imm: 0=EQ,1=NE,2=LTU,3=LTS,4=GTU,5=GTS,6=LEU,7=LES,8=GEU,9=GES)

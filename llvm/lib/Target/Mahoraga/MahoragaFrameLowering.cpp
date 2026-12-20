@@ -22,13 +22,55 @@ bool MahoragaFrameLowering::hasFPImpl(const MachineFunction &MF) const {
          MF.getFunction().hasFnAttribute("frame-pointer");
 }
 
+void MahoragaFrameLowering::determineCalleeSaves(MachineFunction &MF,
+                                                 BitVector &SavedRegs,
+                                                 RegScavenger *RS) const {
+  TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
+  // ra (r1) and s0/fp (r8) are saved/restored explicitly in prologue/epilogue.
+  SavedRegs.reset(Mahoraga::R1);
+  SavedRegs.reset(Mahoraga::R8);
+}
+
+bool MahoragaFrameLowering::spillCalleeSavedRegisters(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+    ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
+  const TargetInstrInfo &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
+  DebugLoc DL = MI != MBB.end() ? MI->getDebugLoc() : DebugLoc();
+  for (const auto &CS : CSI) {
+    Register Reg = CS.getReg();
+    if (Reg == Mahoraga::R1 || Reg == Mahoraga::R8)
+      continue;
+    BuildMI(MBB, MI, DL, TII.get(Mahoraga::P_ST_D))
+        .addReg(Reg, getKillRegState(true))
+        .addFrameIndex(CS.getFrameIdx())
+        .addImm(0);
+  }
+  return true;
+}
+
+bool MahoragaFrameLowering::restoreCalleeSavedRegisters(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+    MutableArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo *TRI) const {
+  const TargetInstrInfo &TII = *MBB.getParent()->getSubtarget().getInstrInfo();
+  DebugLoc DL = MI != MBB.end() ? MI->getDebugLoc() : DebugLoc();
+  for (const auto &CS : reverse(CSI)) {
+    Register Reg = CS.getReg();
+    if (Reg == Mahoraga::R1 || Reg == Mahoraga::R8)
+      continue;
+    BuildMI(MBB, MI, DL, TII.get(Mahoraga::P_LD_D), Reg)
+        .addFrameIndex(CS.getFrameIdx())
+        .addImm(0);
+  }
+  return true;
+}
+
 StackOffset
 MahoragaFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
                                               Register &FrameReg) const {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   uint64_t StackSize = MFI.getStackSize();
-  int64_t RaPad = MFI.hasCalls() ? 8 : 0;
-  int64_t Offset = MFI.getObjectOffset(FI) - RaPad;
+  int64_t FixedPad = (MFI.hasCalls() ? 8 : 0) + (hasFP(MF) ? 8 : 0);
+  int64_t Offset = MFI.getObjectOffset(FI) - FixedPad;
   if (hasFP(MF)) {
     FrameReg = Mahoraga::R8;
     return StackOffset::getFixed(Offset);
@@ -48,7 +90,9 @@ void MahoragaFrameLowering::emitPrologue(MachineFunction &MF,
   BuildMI(MBB, MBBI, DL, TII.get(Mahoraga::P_GET_LINK), Mahoraga::R1);
 
   bool NeedsRA = MFI.hasCalls();
-  uint64_t StackSize = alignTo(MFI.getStackSize() + (NeedsRA ? 8 : 0),
+  bool NeedsFP = hasFP(MF);
+  uint64_t FixedPad = (NeedsRA ? 8 : 0) + (NeedsFP ? 8 : 0);
+  uint64_t StackSize = alignTo(MFI.getStackSize() + FixedPad,
                                getStackAlignment());
 
   if (StackSize > 0) {
@@ -61,7 +105,12 @@ void MahoragaFrameLowering::emitPrologue(MachineFunction &MF,
           .addReg(Mahoraga::R2)
           .addImm(static_cast<int64_t>(StackSize) - 8);
     }
-    if (hasFP(MF)) {
+    if (NeedsFP) {
+      int64_t FPOff = static_cast<int64_t>(StackSize) - (NeedsRA ? 16 : 8);
+      BuildMI(MBB, MBBI, DL, TII.get(Mahoraga::P_ST_D))
+          .addReg(Mahoraga::R8)
+          .addReg(Mahoraga::R2)
+          .addImm(FPOff);
       BuildMI(MBB, MBBI, DL, TII.get(Mahoraga::P_ADDI), Mahoraga::R8)
           .addReg(Mahoraga::R2)
           .addImm(static_cast<int64_t>(StackSize));
@@ -78,8 +127,16 @@ void MahoragaFrameLowering::emitEpilogue(MachineFunction &MF,
   DebugLoc DL = MBBI != MBB.end() ? MBBI->getDebugLoc() : DebugLoc();
 
   uint64_t StackSize = MFI.getStackSize();
+  bool NeedsRA = MFI.hasCalls();
+  bool NeedsFP = hasFP(MF);
   if (StackSize > 0) {
-    if (MFI.hasCalls()) {
+    if (NeedsFP) {
+      int64_t FPOff = static_cast<int64_t>(StackSize) - (NeedsRA ? 16 : 8);
+      BuildMI(MBB, MBBI, DL, TII.get(Mahoraga::P_LD_D), Mahoraga::R8)
+          .addReg(Mahoraga::R2)
+          .addImm(FPOff);
+    }
+    if (NeedsRA) {
       BuildMI(MBB, MBBI, DL, TII.get(Mahoraga::P_LD_D), Mahoraga::R1)
           .addReg(Mahoraga::R2)
           .addImm(static_cast<int64_t>(StackSize) - 8);

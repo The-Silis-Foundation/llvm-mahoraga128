@@ -209,6 +209,26 @@ public:
 
   StringRef getPassName() const override { return "Mahoraga Assembly Printer"; }
 
+  bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
+                       const char *ExtraCode, raw_ostream &OS) override {
+    const MachineOperand &MO = MI->getOperand(OpNo);
+    if (MO.isReg()) {
+      static const char *const kNames[32] = {
+          "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2",
+          "s0",   "s1", "a0", "a1", "a2", "a3", "a4", "a5",
+          "a6",   "a7", "s2", "s3", "s4", "s5", "s6", "s7",
+          "s8",   "s9", "s10","s11","t3", "t4", "t5", "t6"};
+      unsigned R = regNum(MO.getReg());
+      OS << (R < 32 ? kNames[R] : "zero");
+      return false;
+    }
+    if (MO.isImm()) {
+      OS << MO.getImm();
+      return false;
+    }
+    return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, OS);
+  }
+
   void emitInstruction(const MachineInstr *MI) override {
     switch (MI->getOpcode()) {
     case Mahoraga::BUNDLE64:

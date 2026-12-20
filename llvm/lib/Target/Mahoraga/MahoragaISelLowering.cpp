@@ -29,12 +29,12 @@ MahoragaTargetLowering::MahoragaTargetLowering(const TargetMachine &TM,
   setStackPointerRegisterToSaveRestore(Mahoraga::R2);
   setBooleanContents(ZeroOrOneBooleanContent);
 
-  // Hardware has no mandatory DIV/REM in mahoraga64-base -> libcalls.
+  // Hardware has no mandatory DIV/REM in mahoraga64-base -> custom libcall lowering.
   for (MVT VT : {MVT::i32, MVT::i64}) {
-    setOperationAction(ISD::SDIV, VT, LibCall);
-    setOperationAction(ISD::UDIV, VT, LibCall);
-    setOperationAction(ISD::SREM, VT, LibCall);
-    setOperationAction(ISD::UREM, VT, LibCall);
+    setOperationAction(ISD::SDIV, VT, Custom);
+    setOperationAction(ISD::UDIV, VT, Custom);
+    setOperationAction(ISD::SREM, VT, Custom);
+    setOperationAction(ISD::UREM, VT, Custom);
     setOperationAction(ISD::SDIVREM, VT, Expand);
     setOperationAction(ISD::UDIVREM, VT, Expand);
   }
@@ -62,6 +62,10 @@ MahoragaTargetLowering::MahoragaTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::MULHU, MVT::i64, Expand);
   setOperationAction(ISD::SMUL_LOHI, MVT::i64, Expand);
   setOperationAction(ISD::UMUL_LOHI, MVT::i64, Expand);
+  setOperationAction(ISD::VASTART, MVT::Other, Custom);
+  setOperationAction(ISD::VAARG, MVT::Other, Expand);
+  setOperationAction(ISD::VACOPY, MVT::Other, Expand);
+  setOperationAction(ISD::VAEND, MVT::Other, Expand);
 }
 
 const char *MahoragaTargetLowering::getTargetNodeName(unsigned Opcode) const {
@@ -94,6 +98,33 @@ SDValue MahoragaTargetLowering::LowerOperation(SDValue Op,
     auto *ES = cast<ExternalSymbolSDNode>(Op);
     SDValue T = DAG.getTargetExternalSymbol(ES->getSymbol(), MVT::i64);
     return DAG.getNode(MahoragaISD::GA_WRAP, DL, MVT::i64, T);
+  }
+  case ISD::SDIV:
+  case ISD::UDIV:
+  case ISD::SREM:
+  case ISD::UREM: {
+    const char *Name = (Op.getOpcode() == ISD::SDIV) ? "__divdi3" :
+                       (Op.getOpcode() == ISD::UDIV) ? "__udivdi3" :
+                       (Op.getOpcode() == ISD::SREM) ? "__moddi3" : "__umoddi3";
+    TargetLowering::ArgListTy Args;
+    for (unsigned i = 0; i < 2; ++i)
+      Args.emplace_back(Op.getOperand(i), Type::getInt64Ty(*DAG.getContext()),
+                        Attribute::None);
+    SDValue Callee = DAG.getTargetExternalSymbol(Name, MVT::i64);
+    TargetLowering::CallLoweringInfo CLI(DAG);
+    CLI.setDebugLoc(DL)
+        .setChain(DAG.getEntryNode())
+        .setLibCallee(CallingConv::C, Type::getInt64Ty(*DAG.getContext()),
+                      Callee, std::move(Args));
+    return LowerCallTo(CLI).first;
+  }
+  case ISD::VASTART: {
+    MachineFunction &MF = DAG.getMachineFunction();
+    // Use the dedicated varargs save area allocated at the start of the frame.
+    int VarArgsFI = MF.getFrameInfo().getObjectIndexBegin();
+    SDValue Base = DAG.getFrameIndex(VarArgsFI, MVT::i64);
+    return DAG.getStore(Op.getOperand(0), DL, Base, Op.getOperand(1),
+                        MachinePointerInfo());
   }
   default:
     return SDValue();
@@ -135,6 +166,30 @@ SDValue MahoragaTargetLowering::LowerFormalArguments(
       if (VA.getValVT() != MVT::i64)
         L = DAG.getNode(ISD::TRUNCATE, DL, VA.getValVT(), L);
       InVals.push_back(L);
+    }
+  }
+  // If variadic, spill any unallocated arg regs (a0..a7) into a contiguous stack
+  // save area so void*-based va_list / va_arg walks consecutive 8-byte slots.
+  if (IsVarArg) {
+    static const MCPhysReg ArgRegs[] = {
+        Mahoraga::R10, Mahoraga::R11, Mahoraga::R12, Mahoraga::R13,
+        Mahoraga::R14, Mahoraga::R15, Mahoraga::R16, Mahoraga::R17};
+    unsigned FirstUnalloc = CCInfo.getFirstUnallocated(ArgRegs);
+    unsigned NumSave = 8 - FirstUnalloc;
+    if (NumSave > 0) {
+      int VAFI = MFI.CreateStackObject(NumSave * 8, Align(8), false);
+      SmallVector<SDValue, 8> Stores;
+      for (unsigned i = 0; i < NumSave; ++i) {
+        Register VReg = MRI.createVirtualRegister(&Mahoraga::GPRRegClass);
+        MRI.addLiveIn(ArgRegs[FirstUnalloc + i], VReg);
+        SDValue Val = DAG.getCopyFromReg(Chain, DL, VReg, MVT::i64);
+        SDValue Ptr = DAG.getNode(
+            ISD::ADD, DL, MVT::i64, DAG.getFrameIndex(VAFI, MVT::i64),
+            DAG.getConstant(i * 8, DL, MVT::i64));
+        Stores.push_back(
+            DAG.getStore(Chain, DL, Val, Ptr, MachinePointerInfo()));
+      }
+      Chain = DAG.getNode(ISD::TokenFactor, DL, MVT::Other, Stores);
     }
   }
   return Chain;
