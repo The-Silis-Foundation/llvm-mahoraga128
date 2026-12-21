@@ -37,6 +37,14 @@ static cl::opt<unsigned> AluLatency(
     "mahoraga-alu-latency",
     cl::init(2),
     cl::desc("ALU0 pipeline latency in cycles (1 or 2)"));
+static cl::opt<bool> EnableBypass(
+    "mahoraga-enable-bypass",
+    cl::init(true),
+    cl::desc("Enable single-consumer FU-to-FU direct bypassing via kill flags"));
+static cl::opt<bool> EnableIfCvt(
+    "mahoraga-enable-ifcvt",
+    cl::init(true),
+    cl::desc("Enable BOOL_RF guarded move lowering and P_CMP->B0 fusion"));
 
 namespace {
 class MahoragaAsmPrinter : public AsmPrinter {
@@ -64,6 +72,65 @@ class MahoragaAsmPrinter : public AsmPrinter {
   bool PrevReadsR1 = false;
   bool PrevWritesW0 = false;
   bool HasOpenNop = false;
+
+  // Single-consumer FU-to-FU bypass tracker (only valid while the producer's
+  // FU.RES -> Rd writeback is still buffered in PrevWord before flushing).
+  // FuResKind: 0=none, 1=ALU0.RES, 2=SHIFT0.RES, 3=MUL0.RES, 4=LSU0.RDATA
+  unsigned PendResKind = 0;
+  unsigned PendResRd   = 0;
+
+  void setPendRes(unsigned Kind, unsigned Rd) {
+    if (EnablePacketizer && EnableBypass && Rd != 0 && HasPrevFmt01 &&
+        PrevBusMask == (Kind == 2 ? 0x2u : (Kind == 3 ? 0x8u : 0x1u))) {
+      PendResKind = Kind;
+      PendResRd   = Rd;
+    } else {
+      PendResKind = 0;
+      PendResRd   = 0;
+    }
+  }
+
+  void clearPendRes() {
+    PendResKind = 0;
+    PendResRd   = 0;
+  }
+
+  // Return BUS0 source code for PendResKind if wired, else 0.
+  static unsigned bus0SrcForFu(unsigned Kind) {
+    if (Kind == 1) return 4; // ALU0.RES
+    if (Kind == 4) return 6; // LSU0.RDATA
+    return 0;
+  }
+  // Return BUS1 source code for PendResKind if wired, else 0.
+  static unsigned bus1SrcForFu(unsigned Kind) {
+    if (Kind == 1) return 4; // ALU0.RES
+    if (Kind == 2) return 5; // SHIFT0.RES
+    return 0;
+  }
+  // Return BUS2 source code for PendResKind if wired, else 0.
+  static unsigned bus2SrcForFu(unsigned Kind) {
+    if (Kind == 2) return 5; // SHIFT0.RES
+    if (Kind == 3) return 6; // MUL0.RES
+    if (Kind == 4) return 7; // LSU0.RDATA
+    return 0;
+  }
+  // Return BUS3 source code for PendResKind if wired, else 0.
+  static unsigned bus3SrcForFu(unsigned Kind) {
+    if (Kind == 1) return 4; // ALU0.RES
+    if (Kind == 3) return 5; // MUL0.RES
+    return 0;
+  }
+
+  bool canBypass(unsigned Rd, bool IsKill) const {
+    return EnablePacketizer && EnableBypass && IsKill && Rd != 0 &&
+           HasPrevFmt01 && PendResKind != 0 && PendResRd == Rd;
+  }
+
+  void dropPrevForBypass() {
+    HasPrevFmt01 = false;
+    HasOpenNop = false;
+    clearPendRes();
+  }
 
   // Basic-block latency-bubble filler queue (flushed at every BB/call/branch/asm).
   // Replaces dead NOP wait slots in-place with independent pure GPR/IMM moves
@@ -97,6 +164,7 @@ class MahoragaAsmPrinter : public AsmPrinter {
     PrevGprRdMask = PrevGprWrMask = 0;
     PrevWritesFuIn = PrevIsTrig = PrevIsLsu = PrevIsAlu = PrevIsShf = PrevIsMul = false;
     PrevReadsR0 = PrevReadsR1 = PrevWritesW0 = false;
+    clearPendRes();
   }
 
   void invalidateGprLatch(unsigned Rd) {
@@ -181,6 +249,7 @@ class MahoragaAsmPrinter : public AsmPrinter {
                          bool IsAlu = false, bool IsShf = false,
                          bool IsMul = false, bool IsLsu = false,
                          bool IsTrig = false, bool WritesFuIn = false) {
+    clearPendRes();
     unsigned g[4] = {}, s[4] = {}, d[4] = {};
     g[Bus] = G;
     s[Bus] = S;
@@ -294,6 +363,7 @@ class MahoragaAsmPrinter : public AsmPrinter {
       emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
       HasPrevFmt01 = false;
     }
+    clearPendRes();
     flushBbQueue();
     HasOpenNop = false;
   }
@@ -381,33 +451,41 @@ class MahoragaAsmPrinter : public AsmPrinter {
     }
   }
 
-  void emitAluRR(unsigned Rd, unsigned Rs1, unsigned Rs2, unsigned AluDst) {
+  void emitAluRR(unsigned Rd, unsigned Rs1, unsigned Rs2, unsigned AluDst,
+                 bool Rs1Kill = false, bool Rs2Kill = false) {
     if (EnablePacketizer) {
-      // Same-cycle 2-move FMT=01: BUS0(Rs2->ALU0.TRIG_*) + BUS1(Rs1->ALU0.A).
-      // Verified 1:1 in fu_alu_swar.vhd and mahoraga64_fast_sim.c (atomic vs IRQs!).
+      // Single-consumer direct FU-to-FU bypass (elides dead GPR writeback).
+      unsigned b1s = (Rs1 != Rs2 && canBypass(Rs1, Rs1Kill)) ? bus1SrcForFu(PendResKind) : 0;
+      unsigned b0s = (Rs1 != Rs2 && b1s == 0 && canBypass(Rs2, Rs2Kill)) ? bus0SrcForFu(PendResKind) : 0;
       unsigned g[4] = {};
-      unsigned s[4] = {2 /*RFR0=Rs2*/, 2 /*RFR1=Rs1*/, 0, 0};
+      unsigned s[4] = {b0s ? b0s : 2u, b1s ? b1s : 2u, 0, 0};
       unsigned d[4] = {AluDst, 19 /*ALU0.A*/, 0, 0};
-      if (HasPrevFmt01) {
+      unsigned R0 = b0s ? 0u : Rs2;
+      unsigned R1 = b1s ? 0u : Rs1;
+      if (b0s || b1s) {
+        dropPrevForBypass();
+      } else if (HasPrevFmt01) {
         emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
         HasPrevFmt01 = false;
+        clearPendRes();
       }
-      uint64_t W = mkFmt01(Rs2, Rs1, 0, g, s, d);
-      uint64_t RdMask = regBit(Rs1) | regBit(Rs2);
+      uint64_t W = mkFmt01(R0, R1, 0, g, s, d);
+      uint64_t RdMask = (b0s ? 0ULL : regBit(Rs2)) | (b1s ? 0ULL : regBit(Rs1));
       HasPrevFmt01 = true;
       HasOpenNop = false;
       PrevWord = W;
       PrevBusMask = 0x3u;
-      PrevR0 = Rs2; PrevR1 = Rs1; PrevW0 = 0;
+      PrevR0 = R0; PrevR1 = R1; PrevW0 = 0;
       PrevGprRdMask = RdMask; PrevGprWrMask = 0;
       PrevWritesFuIn = true; PrevIsTrig = true;
       PrevIsLsu = false; PrevIsAlu = true; PrevIsShf = false; PrevIsMul = false;
-      PrevReadsR0 = true; PrevReadsR1 = true; PrevWritesW0 = false;
+      PrevReadsR0 = (b0s == 0); PrevReadsR1 = (b1s == 0); PrevWritesW0 = false;
       if (AluLatency >= 2)
         emitNop();
       emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=ALU0.RES*/ 4,
                         /*D=RFW0*/ 1, /*IsAlu=*/true, false, false, false,
                         false, false);
+      setPendRes(1, Rd);
       invalidateGprLatch(Rd);
       return;
     }
@@ -423,11 +501,31 @@ class MahoragaAsmPrinter : public AsmPrinter {
   }
 
   // Direct FMT=00 IMM19 -> ALU0.TRIG_* with co-issued Rs -> ALU0.A (1 cycle, atomic).
-  void emitAluRI(unsigned Rd, unsigned Rs, int64_t Imm19, unsigned AluDst) {
+  void emitAluRI(unsigned Rd, unsigned Rs, int64_t Imm19, unsigned AluDst,
+                 bool RsKill = false) {
     if (EnablePacketizer) {
+      unsigned b1s = canBypass(Rs, RsKill) ? bus1SrcForFu(PendResKind) : 0;
+      if (b1s != 0) {
+        // Direct FU-to-FU bypass: BUS0: IMM19->ALU0.TRIG_* ; BUS1: FU.RES->ALU0.A
+        dropPrevForBypass();
+        emitW(mkFmt00(0, 0, 0,
+                      0, /*S0=IMM*/ 1, AluDst,
+                      0, /*S1=FU.RES*/ b1s, /*D1=ALU0.A*/ 19,
+                      static_cast<uint64_t>(Imm19)),
+              false, false, 0, 0, true);
+        if (AluLatency >= 2)
+          emitNop();
+        emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=ALU0.RES*/ 4,
+                          /*D=RFW0*/ 1, /*IsAlu=*/true, false, false, false,
+                          false, false);
+        setPendRes(1, Rd);
+        invalidateGprLatch(Rd);
+        return;
+      }
       if (HasPrevFmt01) {
         emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
         HasPrevFmt01 = false;
+        clearPendRes();
       }
       // BUS0: IMM19 -> ALU0.TRIG_* ; BUS1: RFR1(Rs) -> ALU0.A (dc=19)
       emitW(mkFmt00(0, /*R1=*/Rs, 0,
@@ -440,6 +538,7 @@ class MahoragaAsmPrinter : public AsmPrinter {
       emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=ALU0.RES*/ 4,
                         /*D=RFW0*/ 1, /*IsAlu=*/true, false, false, false,
                         false, false);
+      setPendRes(1, Rd);
       invalidateGprLatch(Rd);
       return;
     }
@@ -457,32 +556,39 @@ class MahoragaAsmPrinter : public AsmPrinter {
     invalidateGprLatch(Rd);
   }
 
-  void emitShiftRR(unsigned Rd, unsigned Rs1, unsigned Rs2, unsigned ShfDst) {
+  void emitShiftRR(unsigned Rd, unsigned Rs1, unsigned Rs2, unsigned ShfDst,
+                   bool Rs1Kill = false, bool Rs2Kill = false) {
     if (EnablePacketizer) {
-      // Same-cycle 2-move FMT=01: BUS1(Rs1->SHIFT0.A) + BUS2(Rs2->SHIFT0.TRIG_*).
-      // Verified 1:1 in fu_shift_perm.vhd and mahoraga64_fast_sim.c (atomic vs IRQs!).
+      unsigned b1s = (Rs1 != Rs2 && canBypass(Rs1, Rs1Kill)) ? bus1SrcForFu(PendResKind) : 0;
+      unsigned b2s = (Rs1 != Rs2 && b1s == 0 && canBypass(Rs2, Rs2Kill)) ? bus2SrcForFu(PendResKind) : 0;
       unsigned g[4] = {};
-      unsigned s[4] = {0, 2 /*RFR1=Rs1*/, 2 /*RFR0=Rs2*/, 0};
+      unsigned s[4] = {0, b1s ? b1s : 2u, b2s ? b2s : 2u, 0};
       unsigned d[4] = {0, 20 /*SHIFT0.A*/, ShfDst, 0};
-      if (HasPrevFmt01) {
+      unsigned R0 = b2s ? 0u : Rs2;
+      unsigned R1 = b1s ? 0u : Rs1;
+      if (b1s || b2s) {
+        dropPrevForBypass();
+      } else if (HasPrevFmt01) {
         emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
         HasPrevFmt01 = false;
+        clearPendRes();
       }
-      uint64_t W = mkFmt01(Rs2, Rs1, 0, g, s, d);
-      uint64_t RdMask = regBit(Rs1) | regBit(Rs2);
+      uint64_t W = mkFmt01(R0, R1, 0, g, s, d);
+      uint64_t RdMask = (b2s ? 0ULL : regBit(Rs2)) | (b1s ? 0ULL : regBit(Rs1));
       HasPrevFmt01 = true;
       HasOpenNop = false;
       PrevWord = W;
       PrevBusMask = 0x6u;
-      PrevR0 = Rs2; PrevR1 = Rs1; PrevW0 = 0;
+      PrevR0 = R0; PrevR1 = R1; PrevW0 = 0;
       PrevGprRdMask = RdMask; PrevGprWrMask = 0;
       PrevWritesFuIn = true; PrevIsTrig = true;
       PrevIsLsu = false; PrevIsAlu = false; PrevIsShf = true; PrevIsMul = false;
-      PrevReadsR0 = true; PrevReadsR1 = true; PrevWritesW0 = false;
+      PrevReadsR0 = (b2s == 0); PrevReadsR1 = (b1s == 0); PrevWritesW0 = false;
       emitNop();
       emitPackableFmt01(/*Bus=*/1, 0, 0, Rd, 0, /*S=SHIFT0.RES*/ 5,
                         /*D=RFW0*/ 1, false, /*IsShf=*/true, false, false,
                         false, false);
+      setPendRes(2, Rd);
       invalidateGprLatch(Rd);
       return;
     }
@@ -513,7 +619,8 @@ class MahoragaAsmPrinter : public AsmPrinter {
     invalidateGprLatch(Rd);
   }
 
-  void emitLoad(unsigned Rd, unsigned Base, int64_t Off, unsigned LsuDst) {
+  void emitLoad(unsigned Rd, unsigned Base, int64_t Off, unsigned LsuDst,
+                bool BaseKill = false) {
     if (EnablePacketizer && Off != 0 && isInt<19>(Off) && Base != Scratch0) {
       // Fast path: use LSU0's native Base+Offset AGU (eff = base_reg + trig_off).
       // Saves 2 bundles & 1 ALU wait NOP vs. ALU0 ADD, frees ALU0 completely,
@@ -521,6 +628,7 @@ class MahoragaAsmPrinter : public AsmPrinter {
       if (HasPrevFmt01) {
         emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
         HasPrevFmt01 = false;
+        clearPendRes();
       }
       emitW(li19(Scratch0, Off), /*IsNop=*/false, /*IsPureGpr=*/true, 0,
             regBit(Scratch0), true);
@@ -536,8 +644,32 @@ class MahoragaAsmPrinter : public AsmPrinter {
       emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=LSU0.RDATA*/ 6,
                         /*D=RFW0*/ 1, false, false, false, /*IsLsu=*/true,
                         false, false);
+      setPendRes(4, Rd);
       invalidateGprLatch(Rd);
       return;
+    }
+
+    if (EnablePacketizer && Off == 0) {
+      unsigned b0s = canBypass(Base, BaseKill) ? bus0SrcForFu(PendResKind) : 0;
+      if (b0s != 0) {
+        // Direct FU-to-FU bypass: BUS0: FU.RES -> LSU0.ADDR
+        dropPrevForBypass();
+        unsigned g[4] = {};
+        unsigned sA[4] = {b0s, 0, 0, 0}, dA[4] = {20 /*LSU0.ADDR*/, 0, 0, 0};
+        emitW(mkFmt01(0, 0, 0, g, sA, dA), false, false, 0, 0, true);
+        emitPackableFmt01(/*Bus=*/3, 0, 0, 0, 0, /*S=RFR0=zero*/ 2,
+                          /*D=*/LsuDst, false, false, false, /*IsLsu=*/true,
+                          /*IsTrig=*/true, false);
+        emitNop();
+        emitNop();
+        emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=LSU0.RDATA*/ 6,
+                          /*D=RFW0*/ 1, false, false, false, /*IsLsu=*/true,
+                          false, false);
+        setPendRes(4, Rd);
+        LsuAddrReg = -1;
+        invalidateGprLatch(Rd);
+        return;
+      }
     }
 
     unsigned EffBase = Base;
@@ -560,7 +692,8 @@ class MahoragaAsmPrinter : public AsmPrinter {
     invalidateGprLatch(Rd);
   }
 
-  void emitStore(unsigned Val, unsigned Base, int64_t Off, unsigned LsuDst) {
+  void emitStore(unsigned Val, unsigned Base, int64_t Off, unsigned LsuDst,
+                 bool ValKill = false, bool BaseKill = false) {
     if (EnablePacketizer && Off != 0 && isInt<19>(Off) && Base != Scratch0 &&
         Val != Scratch0) {
       // Fast path: use LSU0's native Base+Offset AGU (eff = base_reg + trig_off).
@@ -569,6 +702,7 @@ class MahoragaAsmPrinter : public AsmPrinter {
       if (HasPrevFmt01) {
         emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
         HasPrevFmt01 = false;
+        clearPendRes();
       }
       emitW(li19(Scratch0, Off), /*IsNop=*/false, /*IsPureGpr=*/true, 0,
             regBit(Scratch0), true);
@@ -582,6 +716,26 @@ class MahoragaAsmPrinter : public AsmPrinter {
                         /*IsTrig=*/true, false);
       LsuAddrReg = -1;
       return;
+    }
+    if (EnablePacketizer && Off == 0 && Base != Val) {
+      unsigned b0s = canBypass(Base, BaseKill) ? bus0SrcForFu(PendResKind) : 0;
+      unsigned b1s = (b0s == 0 && canBypass(Val, ValKill)) ? bus1SrcForFu(PendResKind) : 0;
+      if (b0s || b1s) {
+        // Direct FU-to-FU bypass into LSU0.ADDR or LSU0.WDATA.
+        dropPrevForBypass();
+        unsigned g[4] = {};
+        unsigned sA[4] = {b0s ? b0s : 2u, b1s ? b1s : 2u, 0, 0};
+        unsigned dA[4] = {20 /*LSU0.ADDR*/, 27 /*LSU0.WDATA*/, 0, 0};
+        unsigned R0 = b0s ? 0u : Base;
+        unsigned R1 = b1s ? 0u : Val;
+        emitW(mkFmt01(R0, R1, 0, g, sA, dA), false, false,
+              (b0s ? 0ULL : regBit(Base)) | (b1s ? 0ULL : regBit(Val)), 0, true);
+        emitPackableFmt01(/*Bus=*/3, 0, 0, 0, 0, /*S=RFR0=zero*/ 2,
+                          /*D=*/LsuDst, false, false, false, /*IsLsu=*/true,
+                          /*IsTrig=*/true, false);
+        LsuAddrReg = -1;
+        return;
+      }
     }
 
     unsigned EffBase = Base;
@@ -740,19 +894,20 @@ public:
       resetTrackers();
       return;
     }
-    case Mahoraga::P_ADD: emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 5); return;
-    case Mahoraga::P_SUB: emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 6); return;
-    case Mahoraga::P_AND: emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 11); return;
-    case Mahoraga::P_OR:  emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 12); return;
-    case Mahoraga::P_XOR: emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 13); return;
-    case Mahoraga::P_SLL: emitShiftRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 5); return;
-    case Mahoraga::P_SRL: emitShiftRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 6); return;
-    case Mahoraga::P_SRA: emitShiftRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 7); return;
+    case Mahoraga::P_ADD: emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 5, MI->getOperand(1).isKill(), MI->getOperand(2).isKill()); return;
+    case Mahoraga::P_SUB: emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 6, MI->getOperand(1).isKill(), MI->getOperand(2).isKill()); return;
+    case Mahoraga::P_AND: emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 11, MI->getOperand(1).isKill(), MI->getOperand(2).isKill()); return;
+    case Mahoraga::P_OR:  emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 12, MI->getOperand(1).isKill(), MI->getOperand(2).isKill()); return;
+    case Mahoraga::P_XOR: emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 13, MI->getOperand(1).isKill(), MI->getOperand(2).isKill()); return;
+    case Mahoraga::P_SLL: emitShiftRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 5, MI->getOperand(1).isKill(), MI->getOperand(2).isKill()); return;
+    case Mahoraga::P_SRL: emitShiftRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 6, MI->getOperand(1).isKill(), MI->getOperand(2).isKill()); return;
+    case Mahoraga::P_SRA: emitShiftRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 7, MI->getOperand(1).isKill(), MI->getOperand(2).isKill()); return;
     case Mahoraga::P_MUL: emitMulRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg())); return;
     case Mahoraga::P_ADDI: {
       unsigned Rd = regNum(MI->getOperand(0).getReg());
       unsigned Rs = regNum(MI->getOperand(1).getReg());
       int64_t Imm = MI->getOperand(2).getImm();
+      bool RsKill = MI->getOperand(1).isKill();
       if (Imm == 0) {
         if (Rd != Rs) {
           emitPackableFmt01(/*Bus=*/0, /*R0=*/Rs, 0, Rd, 0, /*S=RFR0*/ 2,
@@ -760,42 +915,52 @@ public:
           invalidateGprLatch(Rd);
         }
       } else if (EnablePacketizer && isInt<19>(Imm)) {
-        emitAluRI(Rd, Rs, Imm, 5 /*ADD*/);
+        emitAluRI(Rd, Rs, Imm, 5 /*ADD*/, RsKill);
       } else {
         emitLi(Scratch0, Imm);
         emitAluRR(Rd, Rs, Scratch0, 5 /*ADD*/);
       }
       return;
     }
-    case Mahoraga::P_LD_B:  emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 15); return;
-    case Mahoraga::P_LD_BU: emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 16); return;
-    case Mahoraga::P_LD_H:  emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 17); return;
-    case Mahoraga::P_LD_HU: emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 18); return;
-    case Mahoraga::P_LD_W:  emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 19); return;
+    case Mahoraga::P_LD_B:  emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 15, MI->getOperand(1).isKill()); return;
+    case Mahoraga::P_LD_BU: emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 16, MI->getOperand(1).isKill()); return;
+    case Mahoraga::P_LD_H:  emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 17, MI->getOperand(1).isKill()); return;
+    case Mahoraga::P_LD_HU: emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 18, MI->getOperand(1).isKill()); return;
+    case Mahoraga::P_LD_W:  emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 19, MI->getOperand(1).isKill()); return;
     case Mahoraga::P_LD_WU: {
       unsigned Rd = regNum(MI->getOperand(0).getReg());
-      emitLoad(Rd, regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 19);
+      emitLoad(Rd, regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 19, MI->getOperand(1).isKill());
       emitLi(Scratch1, 0x00000000FFFFFFFFLL);
       emitAluRR(Rd, Rd, Scratch1, 11 /*AND*/);
       return;
     }
-    case Mahoraga::P_LD_D:  emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 23); return;
-    case Mahoraga::P_ST_B:  emitStore(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 20); return;
-    case Mahoraga::P_ST_H:  emitStore(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 21); return;
-    case Mahoraga::P_ST_W:  emitStore(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 22); return;
-    case Mahoraga::P_ST_D:  emitStore(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 24); return;
+    case Mahoraga::P_LD_D:  emitLoad(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 23, MI->getOperand(1).isKill()); return;
+    case Mahoraga::P_ST_B:  emitStore(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 20, MI->getOperand(0).isKill(), MI->getOperand(1).isKill()); return;
+    case Mahoraga::P_ST_H:  emitStore(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 21, MI->getOperand(0).isKill(), MI->getOperand(1).isKill()); return;
+    case Mahoraga::P_ST_W:  emitStore(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 22, MI->getOperand(0).isKill(), MI->getOperand(1).isKill()); return;
+    case Mahoraga::P_ST_D:  emitStore(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), MI->getOperand(2).getImm(), 24, MI->getOperand(0).isKill(), MI->getOperand(1).isKill()); return;
     case Mahoraga::P_CMP:
       emitCmp(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()),
               regNum(MI->getOperand(2).getReg()), MI->getOperand(3).getImm());
       return;
     case Mahoraga::P_SELECT: {
-      flushPending();
       unsigned Rd = regNum(MI->getOperand(0).getReg());
       unsigned C = regNum(MI->getOperand(1).getReg());
       unsigned TV = regNum(MI->getOperand(2).getReg());
       unsigned FV = regNum(MI->getOperand(3).getReg());
-      unsigned g0[4] = {}, s0[4] = {2, 0, 0, 0}, d0[4] = {23 /*B0*/, 0, 0, 0};
-      emitW(mkFmt01(C, 0, 0, g0, s0, d0));
+      unsigned b0s = (EnableIfCvt && canBypass(C, MI->getOperand(1).isKill()))
+                         ? bus0SrcForFu(PendResKind)
+                         : 0;
+      if (b0s != 0) {
+        // Direct FU.RES -> B0 fusion (elides intermediate GPR writeback).
+        dropPrevForBypass();
+        unsigned g0[4] = {}, s0[4] = {b0s, 0, 0, 0}, d0[4] = {23 /*B0*/, 0, 0, 0};
+        emitW(mkFmt01(0, 0, 0, g0, s0, d0));
+      } else {
+        flushPending();
+        unsigned g0[4] = {}, s0[4] = {2, 0, 0, 0}, d0[4] = {23 /*B0*/, 0, 0, 0};
+        emitW(mkFmt01(C, 0, 0, g0, s0, d0));
+      }
       unsigned gT[4] = {3 /*B0*/, 0, 0, 0}, sT[4] = {2, 0, 0, 0}, dT[4] = {1, 0, 0, 0};
       emitW(mkFmt01(TV, 0, Rd, gT, sT, dT));
       unsigned gF[4] = {4 /*NB0*/, 0, 0, 0};
