@@ -61,6 +61,23 @@ class MahoragaAsmPrinter : public AsmPrinter {
   bool PrevWritesW0 = false;
   bool HasOpenNop = false;
 
+  // Basic-block latency-bubble filler queue (flushed at every BB/call/branch/asm).
+  // Replaces dead NOP wait slots in-place with independent pure GPR/IMM moves
+  // (li19 / li32 / mov) from later in the same basic block. Because NOPs are
+  // replaced in-place, producer->consumer latency never shrinks, and because
+  // only pure GPR/IMM moves (zero FU latch usage) are hoisted, trap/IRQ safety
+  // and memory ordering are preserved by construction.
+  struct BbItem {
+    uint64_t Word = 0;
+    bool IsNop = false;
+    bool IsPureGpr = false;
+    bool KnownMasks = false;
+    uint64_t RdMask = 0;
+    uint64_t WrMask = 0;
+  };
+  SmallVector<BbItem, 64> BbQueue;
+  bool InFlushQueue = false;
+
   unsigned regNum(Register R) const {
     return TM.getMCRegisterInfo().getEncodingValue(R);
   }
@@ -87,17 +104,70 @@ class MahoragaAsmPrinter : public AsmPrinter {
     }
   }
 
-  void emitRawW(uint64_t W) {
+  void emitRawW(uint64_t W, bool IsNop = false, bool IsPureGpr = false,
+                uint64_t RdMask = 0, uint64_t WrMask = 0,
+                bool KnownMasks = false) {
+    if (EnablePacketizer && !InFlushQueue) {
+      BbQueue.push_back({W, IsNop, IsPureGpr, KnownMasks, RdMask, WrMask});
+      return;
+    }
     MCInst MI;
     MI.setOpcode(Mahoraga::BUNDLE64);
     MI.addOperand(MCOperand::createImm(static_cast<int64_t>(W)));
     OutStreamer->emitInstruction(MI, getSubtargetInfo());
   }
 
-  void emitW(uint64_t W) {
+  void flushBbQueue() {
+    if (BbQueue.empty())
+      return;
+    if (EnablePacketizer) {
+      for (size_t i = 0; i < BbQueue.size(); ++i) {
+        if (!BbQueue[i].IsNop)
+          continue;
+        uint64_t InterRd = 0, InterWr = 0;
+        size_t Limit = std::min(BbQueue.size(), i + 16);
+        for (size_t j = i + 1; j < Limit; ++j) {
+          const BbItem &Cand = BbQueue[j];
+          if (Cand.IsPureGpr) {
+            bool NoRAW = (Cand.RdMask & InterWr) == 0;
+            bool NoWAW = (Cand.WrMask & InterWr) == 0;
+            bool NoWAR = (Cand.WrMask & InterRd) == 0;
+            if (NoRAW && NoWAW && NoWAR) {
+              BbQueue[i] = Cand;
+              BbQueue.erase(BbQueue.begin() + j);
+              break;
+            }
+          }
+          // Never hoist past any bundle whose exact register masks aren't known
+          // (e.g. 64-bit emitLi using t0/t1, MUL, or custom inline sequences).
+          if (!Cand.KnownMasks)
+            break;
+          InterRd |= Cand.RdMask;
+          InterWr |= Cand.WrMask;
+        }
+      }
+    }
+    InFlushQueue = true;
+    for (const BbItem &It : BbQueue) {
+      MCInst MI;
+      MI.setOpcode(Mahoraga::BUNDLE64);
+      MI.addOperand(MCOperand::createImm(static_cast<int64_t>(It.Word)));
+      OutStreamer->emitInstruction(MI, getSubtargetInfo());
+    }
+    InFlushQueue = false;
+    BbQueue.clear();
+  }
+
+  void emitW(uint64_t W, bool IsNop = false, bool IsPureGpr = false,
+             uint64_t RdMask = 0, uint64_t WrMask = 0,
+             bool KnownMasks = false) {
     HasPrevFmt01 = false;
     HasOpenNop = false;
-    emitRawW(W);
+    emitRawW(W, IsNop, IsPureGpr, RdMask, WrMask, KnownMasks);
+  }
+
+  static uint64_t regBit(unsigned R) {
+    return (R == 0 || R >= 64) ? 0ULL : (1ULL << R);
   }
 
   // Emit a single-slot FMT=01 move, optionally recording it for Tier-2
@@ -183,10 +253,10 @@ class MahoragaAsmPrinter : public AsmPrinter {
         return;
       }
       // Flush previous pending bundle
-      emitRawW(PrevWord);
+      emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
       HasPrevFmt01 = false;
     } else if (HasPrevFmt01) {
-      emitRawW(PrevWord);
+      emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
       HasPrevFmt01 = false;
     }
 
@@ -212,14 +282,15 @@ class MahoragaAsmPrinter : public AsmPrinter {
       return;
     }
 
-    emitRawW(W);
+    emitRawW(W, false, false, RdMask, WrMask, true);
   }
 
   void flushPending() {
     if (HasPrevFmt01) {
-      emitRawW(PrevWord);
+      emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
       HasPrevFmt01 = false;
     }
+    flushBbQueue();
     HasOpenNop = false;
   }
 
@@ -235,8 +306,11 @@ class MahoragaAsmPrinter : public AsmPrinter {
   }
 
   void emitNop() {
-    flushPending();
-    emitW(nop());
+    if (HasPrevFmt01) {
+      emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
+      HasPrevFmt01 = false;
+    }
+    emitW(nop(), /*IsNop=*/true, /*IsPureGpr=*/false, 0, 0, true);
     HasOpenNop = true;
   }
 
@@ -251,12 +325,20 @@ class MahoragaAsmPrinter : public AsmPrinter {
 
   void emitLi(unsigned Rd, int64_t Imm) {
     if (isInt<19>(Imm)) {
-      flushPending();
-      emitW(li19(Rd, Imm));
+      if (HasPrevFmt01) {
+        emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
+        HasPrevFmt01 = false;
+      }
+      emitW(li19(Rd, Imm), /*IsNop=*/false, /*IsPureGpr=*/true, 0, regBit(Rd),
+            true);
       invalidateGprLatch(Rd);
     } else if (isInt<32>(Imm)) {
-      flushPending();
-      emitW(li32(Rd, Imm));
+      if (HasPrevFmt01) {
+        emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
+        HasPrevFmt01 = false;
+      }
+      emitW(li32(Rd, Imm), /*IsNop=*/false, /*IsPureGpr=*/true, 0, regBit(Rd),
+            true);
       invalidateGprLatch(Rd);
     } else {
       // Full 64-bit constant: (hi32 << 32) | (uint32_t)lo32
@@ -310,9 +392,12 @@ class MahoragaAsmPrinter : public AsmPrinter {
   // Direct FMT=00 IMM19 -> ALU0.TRIG_* (skips loading IMM into scratch t0).
   void emitAluRI(unsigned Rd, unsigned Rs, int64_t Imm19, unsigned AluDst) {
     emitAluA(Rs);
-    flushPending();
+    if (HasPrevFmt01) {
+      emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
+      HasPrevFmt01 = false;
+    }
     emitW(mkFmt00(0, 0, 0, 0, /*S=IMM*/ 1, AluDst, 0, 0, 0,
-                  static_cast<uint64_t>(Imm19)));
+                  static_cast<uint64_t>(Imm19)), false, false, 0, 0, true);
     emitNop();
     emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=ALU0.RES*/ 4,
                       /*D=RFW0*/ 1, /*IsAlu=*/true, false, false, false,
@@ -349,19 +434,21 @@ class MahoragaAsmPrinter : public AsmPrinter {
   }
 
   void emitLoad(unsigned Rd, unsigned Base, int64_t Off, unsigned LsuDst) {
-    if (EnablePacketizer && Off != 0 && isInt<19>(Off)) {
-      // Fast path: reuse ALU0.A if already Base, trigger ADD with IMM19,
-      // and bypass ALU0.RES directly into LSU0.ADDR (no t0 bounce).
-      emitAluA(Base);
-      flushPending();
-      emitW(mkFmt00(0, 0, 0, 0, /*S=IMM*/ 1, /*ALU0.TRIG_ADD*/ 5,
-                    0, 0, 0, static_cast<uint64_t>(Off)));
-      emitNop();
-      emitPackableFmt01(/*Bus=*/0, 0, 0, 0, 0, /*S=ALU0.RES*/ 4,
-                        /*D=LSU0.ADDR*/ 20, /*IsAlu=*/true, false, false,
+    if (EnablePacketizer && Off != 0 && isInt<19>(Off) && Base != Scratch0) {
+      // Fast path: use LSU0's native Base+Offset AGU (eff = base_reg + trig_off).
+      // Saves 2 bundles & 1 ALU wait NOP vs. ALU0 ADD, frees ALU0 completely,
+      // and keeps IMM(Off)->t0 as a pure GPR move eligible for NOP bubble filling.
+      if (HasPrevFmt01) {
+        emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
+        HasPrevFmt01 = false;
+      }
+      emitW(li19(Scratch0, Off), /*IsNop=*/false, /*IsPureGpr=*/true, 0,
+            regBit(Scratch0), true);
+      emitPackableFmt01(/*Bus=*/0, /*R0=*/Base, 0, 0, 0, /*S=RFR0*/ 2,
+                        /*D=LSU0.ADDR*/ 20, false, false, false,
                         /*IsLsu=*/true, false, /*WritesFuIn=*/true);
       LsuAddrReg = -1;
-      emitPackableFmt01(/*Bus=*/3, 0, 0, 0, 0, /*S=RFR0=zero*/ 2,
+      emitPackableFmt01(/*Bus=*/3, /*R0=*/Scratch0, 0, 0, 0, /*S=RFR0*/ 2,
                         /*D=*/LsuDst, false, false, false, /*IsLsu=*/true,
                         /*IsTrig=*/true, false);
       emitNop();
@@ -394,24 +481,26 @@ class MahoragaAsmPrinter : public AsmPrinter {
   }
 
   void emitStore(unsigned Val, unsigned Base, int64_t Off, unsigned LsuDst) {
-    if (EnablePacketizer && Off != 0 && isInt<19>(Off)) {
-      // Fast path: reuse ALU0.A if already Base, co-issue IMM19->ALU0.TRIG_ADD
-      // with Val->LSU0.WDATA in a single FMT=00 bundle, and bypass ALU0.RES
-      // directly into LSU0.ADDR (saves 3-4 bundles per offset store).
-      emitAluA(Base);
-      flushPending();
-      emitW(mkFmt00(0, /*R1=*/Val, 0,
-                    0, /*S0=IMM*/ 1, /*D0=ALU0.TRIG_ADD*/ 5,
-                    0, /*S1=RFR1*/ 2, /*D1=LSU0.WDATA*/ 27,
-                    static_cast<uint64_t>(Off)));
-      emitNop();
-      emitPackableFmt01(/*Bus=*/0, 0, 0, 0, 0, /*S=ALU0.RES*/ 4,
-                        /*D=LSU0.ADDR*/ 20, /*IsAlu=*/true, false, false,
-                        /*IsLsu=*/true, false, /*WritesFuIn=*/true);
-      LsuAddrReg = -1;
-      emitPackableFmt01(/*Bus=*/3, 0, 0, 0, 0, /*S=RFR0=zero*/ 2,
+    if (EnablePacketizer && Off != 0 && isInt<19>(Off) && Base != Scratch0 &&
+        Val != Scratch0) {
+      // Fast path: use LSU0's native Base+Offset AGU (eff = base_reg + trig_off).
+      // 3 bundles total (down from 5), 0 NOPs, 0 ALU0 usage, and IMM(Off)->t0
+      // is a pure GPR move eligible for hoisting into preceding NOP bubbles.
+      if (HasPrevFmt01) {
+        emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
+        HasPrevFmt01 = false;
+      }
+      emitW(li19(Scratch0, Off), /*IsNop=*/false, /*IsPureGpr=*/true, 0,
+            regBit(Scratch0), true);
+      unsigned g[4] = {};
+      unsigned sA[4] = {2 /*RFR0*/, 2 /*RFR1*/, 0, 0};
+      unsigned dA[4] = {20 /*LSU0.ADDR*/, 27 /*LSU0.WDATA*/, 0, 0};
+      emitW(mkFmt01(Base, Val, 0, g, sA, dA), false, false,
+            regBit(Base) | regBit(Val), 0, true);
+      emitPackableFmt01(/*Bus=*/3, /*R0=*/Scratch0, 0, 0, 0, /*S=RFR0*/ 2,
                         /*D=*/LsuDst, false, false, false, /*IsLsu=*/true,
                         /*IsTrig=*/true, false);
+      LsuAddrReg = -1;
       return;
     }
 
