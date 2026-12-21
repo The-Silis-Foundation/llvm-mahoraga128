@@ -21,6 +21,7 @@
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Compiler.h"
 
 using namespace llvm;
@@ -28,24 +29,203 @@ using namespace llvm::MahoragaBundle;
 
 #define DEBUG_TYPE "asm-printer"
 
+static cl::opt<bool> EnablePacketizer(
+    "mahoraga-enable-packetizer",
+    cl::init(true),
+    cl::desc("Enable Mahoraga multi-slot TTA move packetizer"));
+
 namespace {
 class MahoragaAsmPrinter : public AsmPrinter {
   unsigned Scratch0 = 5; // t0 (r5) reserved
   unsigned Scratch1 = 6; // t1 (r6) reserved
   unsigned LabelCounter = 0;
 
+  // Intra-basic-block operand-latch tracker (reset at every BB/call/branch/asm).
+  // Matches synchronous read-before-write semantics in mahoraga_core.vhd:
+  // a move into ALU0.A / LSU0.ADDR takes effect on the *next* bundle.
+  int AluAReg = -1;
+  int LsuAddrReg = -1;
+  bool HasPrevFmt01 = false;
+  uint64_t PrevWord = 0;
+  unsigned PrevBusMask = 0;
+  unsigned PrevR0 = 0, PrevR1 = 0, PrevW0 = 0;
+  uint64_t PrevGprRdMask = 0, PrevGprWrMask = 0;
+  bool PrevWritesFuIn = false;
+  bool PrevIsTrig = false;
+  bool PrevIsLsu = false;
+  bool PrevIsAlu = false;
+  bool PrevIsShf = false;
+  bool PrevIsMul = false;
+  bool PrevReadsR0 = false;
+  bool PrevReadsR1 = false;
+  bool PrevWritesW0 = false;
+  bool HasOpenNop = false;
+
   unsigned regNum(Register R) const {
     return TM.getMCRegisterInfo().getEncodingValue(R);
   }
 
-  void emitW(uint64_t W) {
+  void resetTrackers() {
+    AluAReg = -1;
+    LsuAddrReg = -1;
+    HasPrevFmt01 = false;
+    HasOpenNop = false;
+    PrevWord = 0;
+    PrevBusMask = 0;
+    PrevR0 = PrevR1 = PrevW0 = 0;
+    PrevGprRdMask = PrevGprWrMask = 0;
+    PrevWritesFuIn = PrevIsTrig = PrevIsLsu = PrevIsAlu = PrevIsShf = PrevIsMul = false;
+    PrevReadsR0 = PrevReadsR1 = PrevWritesW0 = false;
+  }
+
+  void invalidateGprLatch(unsigned Rd) {
+    if (Rd != 0) {
+      if (AluAReg == static_cast<int>(Rd))
+        AluAReg = -1;
+      if (LsuAddrReg == static_cast<int>(Rd))
+        LsuAddrReg = -1;
+    }
+  }
+
+  void emitRawW(uint64_t W) {
     MCInst MI;
     MI.setOpcode(Mahoraga::BUNDLE64);
     MI.addOperand(MCOperand::createImm(static_cast<int64_t>(W)));
     OutStreamer->emitInstruction(MI, getSubtargetInfo());
   }
 
+  void emitW(uint64_t W) {
+    HasPrevFmt01 = false;
+    HasOpenNop = false;
+    emitRawW(W);
+  }
+
+  // Emit a single-slot FMT=01 move, optionally recording it for Tier-2
+  // cross-instruction packing with the immediately following compatible move.
+  void emitPackableFmt01(unsigned Bus, unsigned R0, unsigned R1, unsigned W0,
+                         unsigned G, unsigned S, unsigned D,
+                         bool IsAlu = false, bool IsShf = false,
+                         bool IsMul = false, bool IsLsu = false,
+                         bool IsTrig = false, bool WritesFuIn = false) {
+    unsigned g[4] = {}, s[4] = {}, d[4] = {};
+    g[Bus] = G;
+    s[Bus] = S;
+    d[Bus] = D;
+    uint64_t W = mkFmt01(R0, R1, W0, g, s, d);
+
+    bool ReadsR0 = (S == 2 && (Bus == 0 || Bus == 2 || Bus == 3));
+    bool ReadsR1 = (S == 2 && Bus == 1);
+    bool WritesW0 = (D == 1);
+    uint64_t RdMask = 0, WrMask = 0;
+    if (R0 != 0 && ReadsR0)
+      RdMask |= (1ULL << R0);
+    if (R1 != 0 && ReadsR1)
+      RdMask |= (1ULL << R1);
+    if (W0 != 0 && WritesW0)
+      WrMask |= (1ULL << W0);
+
+    if (EnablePacketizer && HasPrevFmt01 && G == 0) {
+      bool BusFree = (PrevBusMask & (1u << Bus)) == 0;
+      bool R0Ok = (!ReadsR0 || !PrevReadsR0 || PrevR0 == R0);
+      bool R1Ok = (!ReadsR1 || !PrevReadsR1 || PrevR1 == R1);
+      bool W0Ok = (!WritesW0 || !PrevWritesW0 || PrevW0 == W0);
+      bool NoRAW = (RdMask & PrevGprWrMask) == 0;
+      bool NoWAW = (WrMask & PrevGprWrMask) == 0;
+      bool NoWAR = (WrMask & PrevGprRdMask) == 0;
+      // Never co-issue a write to an FU input latch with a trigger on the same FU,
+      // never co-issue two LSU moves, and never co-issue two ops on the same FU.
+      bool NoFuConflict =
+          !(PrevIsAlu && IsAlu) &&
+          !(PrevIsShf && IsShf) &&
+          !(PrevIsMul && IsMul) &&
+          !(PrevIsLsu && IsLsu) &&
+          !(PrevWritesFuIn && WritesFuIn) &&
+          !(PrevIsTrig && IsTrig);
+      // Avoid merging a move that reads an FU result written in the prev slot
+      bool ReadsFuRes = (Bus == 0 && (S == 4 || S == 5 || S == 6 || S == 7)) ||
+                        (Bus == 1 && (S == 4 || S == 5 || S == 6)) ||
+                        (Bus == 2 && (S == 4 || S == 5 || S == 6 || S == 7)) ||
+                        (Bus == 3 && (S == 4 || S == 5 || S == 6));
+      bool SafeFuRead = !ReadsFuRes || (!PrevIsAlu && !PrevIsShf && !PrevIsMul && !PrevIsLsu);
+
+      if (BusFree && R0Ok && R1Ok && W0Ok && NoRAW && NoWAW && NoWAR &&
+          NoFuConflict && SafeFuRead) {
+        // Merge slot into PrevWord (update header R0/R1/W0 and slot bits)
+        unsigned NewR0 = PrevReadsR0 ? PrevR0 : (ReadsR0 ? R0 : 0);
+        unsigned NewR1 = PrevReadsR1 ? PrevR1 : (ReadsR1 ? R1 : 0);
+        unsigned NewW0 = PrevWritesW0 ? PrevW0 : (WritesW0 ? W0 : 0);
+        uint64_t Merged = PrevWord;
+        Merged &= ~((0x1FULL << 50) | (0x1FULL << 45) | (0x1FULL << 40));
+        Merged |= ((uint64_t)(NewR0 & 31) << 50) |
+                  ((uint64_t)(NewR1 & 31) << 45) |
+                  ((uint64_t)(NewW0 & 31) << 40);
+        unsigned sh = (3 - Bus) * 10;
+        Merged |= ((uint64_t)(encodeG2(G) & 3) << (sh + 8)) |
+                  ((uint64_t)(S & 7) << (sh + 5)) |
+                  ((uint64_t)(D & 31) << sh);
+        // Replace pending word by emitting merged word and closing it
+        PrevWord = Merged;
+        PrevBusMask |= (1u << Bus);
+        PrevR0 = NewR0;
+        PrevR1 = NewR1;
+        PrevW0 = NewW0;
+        PrevGprRdMask |= RdMask;
+        PrevGprWrMask |= WrMask;
+        PrevWritesFuIn |= WritesFuIn;
+        PrevIsTrig |= IsTrig;
+        PrevIsLsu |= IsLsu;
+        PrevIsAlu |= IsAlu;
+        PrevIsShf |= IsShf;
+        PrevIsMul |= IsMul;
+        PrevReadsR0 |= ReadsR0;
+        PrevReadsR1 |= ReadsR1;
+        PrevWritesW0 |= WritesW0;
+        return;
+      }
+      // Flush previous pending bundle
+      emitRawW(PrevWord);
+      HasPrevFmt01 = false;
+    } else if (HasPrevFmt01) {
+      emitRawW(PrevWord);
+      HasPrevFmt01 = false;
+    }
+
+    if (EnablePacketizer && G == 0) {
+      HasPrevFmt01 = true;
+      HasOpenNop = false;
+      PrevWord = W;
+      PrevBusMask = (1u << Bus);
+      PrevR0 = R0;
+      PrevR1 = R1;
+      PrevW0 = W0;
+      PrevGprRdMask = RdMask;
+      PrevGprWrMask = WrMask;
+      PrevWritesFuIn = WritesFuIn;
+      PrevIsTrig = IsTrig;
+      PrevIsLsu = IsLsu;
+      PrevIsAlu = IsAlu;
+      PrevIsShf = IsShf;
+      PrevIsMul = IsMul;
+      PrevReadsR0 = ReadsR0;
+      PrevReadsR1 = ReadsR1;
+      PrevWritesW0 = WritesW0;
+      return;
+    }
+
+    emitRawW(W);
+  }
+
+  void flushPending() {
+    if (HasPrevFmt01) {
+      emitRawW(PrevWord);
+      HasPrevFmt01 = false;
+    }
+    HasOpenNop = false;
+  }
+
   void emitWF(uint64_t W, unsigned FK, const MCExpr *E) {
+    flushPending();
+    resetTrackers();
     MCInst MI;
     MI.setOpcode(Mahoraga::BUNDLE64_FIXUP);
     MI.addOperand(MCOperand::createImm(static_cast<int64_t>(W)));
@@ -54,17 +234,35 @@ class MahoragaAsmPrinter : public AsmPrinter {
     OutStreamer->emitInstruction(MI, getSubtargetInfo());
   }
 
-  void emitNop() { emitW(nop()); }
+  void emitNop() {
+    flushPending();
+    emitW(nop());
+    HasOpenNop = true;
+  }
+
+  // Emit Rs -> ALU0.A explicitly on every ALU/AGU op.
+  // Cross-instruction ALU0.A latch reuse is intentionally disabled because
+  // ALU0.A is a transient FU input latch not saved/restored across traps/IRQs.
+  void emitAluA(unsigned Rs) {
+    emitPackableFmt01(/*Bus=*/0, /*R0=*/Rs, 0, 0, 0, /*S=RFR0*/ 2,
+                      /*D=ALU0.A*/ 3, /*IsAlu=*/true, false, false, false,
+                      false, /*WritesFuIn=*/true);
+  }
 
   void emitLi(unsigned Rd, int64_t Imm) {
     if (isInt<19>(Imm)) {
+      flushPending();
       emitW(li19(Rd, Imm));
+      invalidateGprLatch(Rd);
     } else if (isInt<32>(Imm)) {
+      flushPending();
       emitW(li32(Rd, Imm));
+      invalidateGprLatch(Rd);
     } else {
       // Full 64-bit constant: (hi32 << 32) | (uint32_t)lo32
       int32_t Hi = static_cast<int32_t>(Imm >> 32);
       uint32_t Lo = static_cast<uint32_t>(Imm & 0xFFFFFFFFULL);
+      flushPending();
       emitW(li32(Rd, Hi));
       unsigned g[4] = {};
       unsigned sA[4] = {0, 2 /*RFR1=Rd*/, 0, 0}, dA[4] = {0, 20 /*SHIFT0.A*/, 0, 0};
@@ -92,32 +290,52 @@ class MahoragaAsmPrinter : public AsmPrinter {
         }
         emitAluRR(Rd, Rd, Scratch1, 12 /*OR*/);
       }
+      flushPending();
+      resetTrackers();
     }
   }
 
   void emitAluRR(unsigned Rd, unsigned Rs1, unsigned Rs2, unsigned AluDst) {
-    unsigned g[4] = {};
-    unsigned sA[4] = {2, 0, 0, 0}, dA[4] = {3 /*ALU0.A*/, 0, 0, 0};
-    unsigned sT[4] = {2, 0, 0, 0}, dT[4] = {AluDst, 0, 0, 0};
-    unsigned sR[4] = {4 /*ALU0.RES*/, 0, 0, 0}, dR[4] = {1 /*RFW0*/, 0, 0, 0};
-    emitW(mkFmt01(Rs1, 0, 0, g, sA, dA));
-    emitW(mkFmt01(Rs2, 0, 0, g, sT, dT));
+    emitAluA(Rs1);
+    emitPackableFmt01(/*Bus=*/0, /*R0=*/Rs2, 0, 0, 0, /*S=RFR0*/ 2,
+                      /*D=*/AluDst, /*IsAlu=*/true, false, false, false,
+                      /*IsTrig=*/true, false);
     emitNop();
-    emitW(mkFmt01(0, 0, Rd, g, sR, dR));
+    emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=ALU0.RES*/ 4,
+                      /*D=RFW0*/ 1, /*IsAlu=*/true, false, false, false,
+                      false, false);
+    invalidateGprLatch(Rd);
+  }
+
+  // Direct FMT=00 IMM19 -> ALU0.TRIG_* (skips loading IMM into scratch t0).
+  void emitAluRI(unsigned Rd, unsigned Rs, int64_t Imm19, unsigned AluDst) {
+    emitAluA(Rs);
+    flushPending();
+    emitW(mkFmt00(0, 0, 0, 0, /*S=IMM*/ 1, AluDst, 0, 0, 0,
+                  static_cast<uint64_t>(Imm19)));
+    emitNop();
+    emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=ALU0.RES*/ 4,
+                      /*D=RFW0*/ 1, /*IsAlu=*/true, false, false, false,
+                      false, false);
+    invalidateGprLatch(Rd);
   }
 
   void emitShiftRR(unsigned Rd, unsigned Rs1, unsigned Rs2, unsigned ShfDst) {
-    unsigned g[4] = {};
-    unsigned sA[4] = {0, 2 /*RFR1*/, 0, 0}, dA[4] = {0, 20 /*SHIFT0.A*/, 0, 0};
-    unsigned sT[4] = {0, 0, 2 /*RFR0*/, 0}, dT[4] = {0, 0, ShfDst, 0};
-    unsigned sR[4] = {0, 5 /*SHIFT0.RES*/, 0, 0}, dR[4] = {0, 1 /*RFW0*/, 0, 0};
-    emitW(mkFmt01(0, Rs1, 0, g, sA, dA));
-    emitW(mkFmt01(Rs2, 0, 0, g, sT, dT));
+    emitPackableFmt01(/*Bus=*/1, 0, /*R1=*/Rs1, 0, 0, /*S=RFR1*/ 2,
+                      /*D=SHIFT0.A*/ 20, false, /*IsShf=*/true, false, false,
+                      false, /*WritesFuIn=*/true);
+    emitPackableFmt01(/*Bus=*/2, /*R0=*/Rs2, 0, 0, 0, /*S=RFR0*/ 2,
+                      /*D=*/ShfDst, false, /*IsShf=*/true, false, false,
+                      /*IsTrig=*/true, false);
     emitNop();
-    emitW(mkFmt01(0, 0, Rd, g, sR, dR));
+    emitPackableFmt01(/*Bus=*/1, 0, 0, Rd, 0, /*S=SHIFT0.RES*/ 5,
+                      /*D=RFW0*/ 1, false, /*IsShf=*/true, false, false,
+                      false, false);
+    invalidateGprLatch(Rd);
   }
 
   void emitMulRR(unsigned Rd, unsigned Rs1, unsigned Rs2) {
+    flushPending();
     unsigned g[4] = {};
     unsigned sA[4] = {0, 0, 0, 2 /*RFR0*/}, dA[4] = {0, 0, 0, 3 /*MUL0.A*/};
     unsigned sT[4] = {0, 0, 0, 2 /*RFR0*/}, dT[4] = {0, 0, 0, 4 /*MUL0.TRIG_MUL*/};
@@ -127,15 +345,41 @@ class MahoragaAsmPrinter : public AsmPrinter {
     emitNop();
     emitNop();
     emitW(mkFmt01(0, 0, Rd, g, sR, dR));
+    invalidateGprLatch(Rd);
   }
 
   void emitLoad(unsigned Rd, unsigned Base, int64_t Off, unsigned LsuDst) {
+    if (EnablePacketizer && Off != 0 && isInt<19>(Off)) {
+      // Fast path: reuse ALU0.A if already Base, trigger ADD with IMM19,
+      // and bypass ALU0.RES directly into LSU0.ADDR (no t0 bounce).
+      emitAluA(Base);
+      flushPending();
+      emitW(mkFmt00(0, 0, 0, 0, /*S=IMM*/ 1, /*ALU0.TRIG_ADD*/ 5,
+                    0, 0, 0, static_cast<uint64_t>(Off)));
+      emitNop();
+      emitPackableFmt01(/*Bus=*/0, 0, 0, 0, 0, /*S=ALU0.RES*/ 4,
+                        /*D=LSU0.ADDR*/ 20, /*IsAlu=*/true, false, false,
+                        /*IsLsu=*/true, false, /*WritesFuIn=*/true);
+      LsuAddrReg = -1;
+      emitPackableFmt01(/*Bus=*/3, 0, 0, 0, 0, /*S=RFR0=zero*/ 2,
+                        /*D=*/LsuDst, false, false, false, /*IsLsu=*/true,
+                        /*IsTrig=*/true, false);
+      emitNop();
+      emitNop();
+      emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=LSU0.RDATA*/ 6,
+                        /*D=RFW0*/ 1, false, false, false, /*IsLsu=*/true,
+                        false, false);
+      invalidateGprLatch(Rd);
+      return;
+    }
+
     unsigned EffBase = Base;
     if (Off != 0) {
       emitLi(Scratch0, Off);
       emitAluRR(Scratch0, Base, Scratch0, 5 /*ADD*/);
       EffBase = Scratch0;
     }
+    flushPending();
     unsigned g[4] = {};
     unsigned sA[4] = {2, 0, 0, 0}, dA[4] = {20 /*LSU0.ADDR*/, 0, 0, 0};
     unsigned sT[4] = {0, 0, 0, 2 /*RFR0=zero*/}, dT[4] = {0, 0, 0, LsuDst};
@@ -145,21 +389,46 @@ class MahoragaAsmPrinter : public AsmPrinter {
     emitNop();
     emitNop();
     emitW(mkFmt01(0, 0, Rd, g, sR, dR));
+    LsuAddrReg = -1;
+    invalidateGprLatch(Rd);
   }
 
   void emitStore(unsigned Val, unsigned Base, int64_t Off, unsigned LsuDst) {
+    if (EnablePacketizer && Off != 0 && isInt<19>(Off)) {
+      // Fast path: reuse ALU0.A if already Base, co-issue IMM19->ALU0.TRIG_ADD
+      // with Val->LSU0.WDATA in a single FMT=00 bundle, and bypass ALU0.RES
+      // directly into LSU0.ADDR (saves 3-4 bundles per offset store).
+      emitAluA(Base);
+      flushPending();
+      emitW(mkFmt00(0, /*R1=*/Val, 0,
+                    0, /*S0=IMM*/ 1, /*D0=ALU0.TRIG_ADD*/ 5,
+                    0, /*S1=RFR1*/ 2, /*D1=LSU0.WDATA*/ 27,
+                    static_cast<uint64_t>(Off)));
+      emitNop();
+      emitPackableFmt01(/*Bus=*/0, 0, 0, 0, 0, /*S=ALU0.RES*/ 4,
+                        /*D=LSU0.ADDR*/ 20, /*IsAlu=*/true, false, false,
+                        /*IsLsu=*/true, false, /*WritesFuIn=*/true);
+      LsuAddrReg = -1;
+      emitPackableFmt01(/*Bus=*/3, 0, 0, 0, 0, /*S=RFR0=zero*/ 2,
+                        /*D=*/LsuDst, false, false, false, /*IsLsu=*/true,
+                        /*IsTrig=*/true, false);
+      return;
+    }
+
     unsigned EffBase = Base;
     if (Off != 0) {
       emitLi(Scratch0, Off);
       emitAluRR(Scratch0, Base, Scratch0, 5 /*ADD*/);
       EffBase = Scratch0;
     }
+    flushPending();
     unsigned g[4] = {};
     unsigned sA[4] = {2 /*RFR0*/, 2 /*RFR1*/, 0, 0};
     unsigned dA[4] = {20 /*LSU0.ADDR*/, 27 /*LSU0.WDATA*/, 0, 0};
     unsigned sT[4] = {0, 0, 0, 2 /*RFR0=zero*/}, dT[4] = {0, 0, 0, LsuDst};
     emitW(mkFmt01(EffBase, Val, 0, g, sA, dA));
     emitW(mkFmt01(0, 0, 0, g, sT, dT));
+    LsuAddrReg = -1;
   }
 
   void emitCmp(unsigned Rd, unsigned Rs1, unsigned Rs2, int64_t CC) {
@@ -180,8 +449,12 @@ class MahoragaAsmPrinter : public AsmPrinter {
     }
     emitAluRR(Rd, Rs1, Rs2, AluDst);
     if (Invert) {
-      emitW(li19(Scratch1, 1));
-      emitAluRR(Rd, Rd, Scratch1, 13 /*XOR*/);
+      if (EnablePacketizer) {
+        emitAluRI(Rd, Rd, 1, 13 /*XOR*/);
+      } else {
+        emitW(li19(Scratch1, 1));
+        emitAluRR(Rd, Rd, Scratch1, 13 /*XOR*/);
+      }
     }
   }
 
@@ -211,8 +484,41 @@ public:
 
   StringRef getPassName() const override { return "Mahoraga Assembly Printer"; }
 
+  void emitFunctionBodyStart() override {
+    flushPending();
+    resetTrackers();
+  }
+
+  void emitFunctionBodyEnd() override {
+    flushPending();
+    resetTrackers();
+  }
+
+  void emitBasicBlockStart(const MachineBasicBlock &MBB) override {
+    flushPending();
+    resetTrackers();
+    AsmPrinter::emitBasicBlockStart(MBB);
+  }
+
+  void emitInlineAsmStart() const override {
+    auto *Self = const_cast<MahoragaAsmPrinter *>(this);
+    Self->flushPending();
+    Self->resetTrackers();
+    AsmPrinter::emitInlineAsmStart();
+  }
+
+  void emitInlineAsmEnd(const MCSubtargetInfo &StartInfo,
+                        const MCSubtargetInfo *EndInfo,
+                        const MachineInstr *MI) override {
+    flushPending();
+    resetTrackers();
+    AsmPrinter::emitInlineAsmEnd(StartInfo, EndInfo, MI);
+  }
+
   bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
                        const char *ExtraCode, raw_ostream &OS) override {
+    flushPending();
+    resetTrackers();
     const MachineOperand &MO = MI->getOperand(OpNo);
     if (MO.isReg()) {
       static const char *const kNames[32] = {
@@ -234,15 +540,21 @@ public:
   void emitInstruction(const MachineInstr *MI) override {
     switch (MI->getOpcode()) {
     case Mahoraga::BUNDLE64:
+      flushPending();
+      resetTrackers();
       emitW(static_cast<uint64_t>(MI->getOperand(0).getImm()));
       return;
     case Mahoraga::P_NOP:
       emitNop();
       return;
-    case Mahoraga::P_MOV:
-      emitW(mov(regNum(MI->getOperand(0).getReg()),
-                regNum(MI->getOperand(1).getReg())));
+    case Mahoraga::P_MOV: {
+      unsigned Rd = regNum(MI->getOperand(0).getReg());
+      unsigned Rs = regNum(MI->getOperand(1).getReg());
+      emitPackableFmt01(/*Bus=*/0, /*R0=*/Rs, 0, Rd, 0, /*S=RFR0*/ 2,
+                        /*D=RFW0*/ 1);
+      invalidateGprLatch(Rd);
       return;
+    }
     case Mahoraga::P_LI:
       emitLi(regNum(MI->getOperand(0).getReg()), MI->getOperand(1).getImm());
       return;
@@ -251,10 +563,12 @@ public:
              Mahoraga::fixup_mahoraga_abs_lo32, getSymExpr(MI->getOperand(1)));
       return;
     case Mahoraga::P_GET_LINK: {
+      flushPending();
       unsigned Rd = regNum(MI->getOperand(0).getReg());
       emitW(mkFmt00(0, 0, 0, 0, 1, 27 /*CSR_RD*/, 0, 0, 0, 2 /*CSR_LINK*/));
       unsigned g[4] = {}, s[4] = {7 /*GCU0.CSR*/, 0, 0, 0}, d[4] = {1, 0, 0, 0};
       emitW(mkFmt01(0, 0, Rd, g, s, d));
+      resetTrackers();
       return;
     }
     case Mahoraga::P_ADD: emitAluRR(regNum(MI->getOperand(0).getReg()), regNum(MI->getOperand(1).getReg()), regNum(MI->getOperand(2).getReg()), 5); return;
@@ -271,7 +585,13 @@ public:
       unsigned Rs = regNum(MI->getOperand(1).getReg());
       int64_t Imm = MI->getOperand(2).getImm();
       if (Imm == 0) {
-        if (Rd != Rs) emitW(mov(Rd, Rs));
+        if (Rd != Rs) {
+          emitPackableFmt01(/*Bus=*/0, /*R0=*/Rs, 0, Rd, 0, /*S=RFR0*/ 2,
+                            /*D=RFW0*/ 1);
+          invalidateGprLatch(Rd);
+        }
+      } else if (EnablePacketizer && isInt<19>(Imm)) {
+        emitAluRI(Rd, Rs, Imm, 5 /*ADD*/);
       } else {
         emitLi(Scratch0, Imm);
         emitAluRR(Rd, Rs, Scratch0, 5 /*ADD*/);
@@ -300,6 +620,7 @@ public:
               regNum(MI->getOperand(2).getReg()), MI->getOperand(3).getImm());
       return;
     case Mahoraga::P_SELECT: {
+      flushPending();
       unsigned Rd = regNum(MI->getOperand(0).getReg());
       unsigned C = regNum(MI->getOperand(1).getReg());
       unsigned TV = regNum(MI->getOperand(2).getReg());
@@ -310,6 +631,7 @@ public:
       emitW(mkFmt01(TV, 0, Rd, gT, sT, dT));
       unsigned gF[4] = {4 /*NB0*/, 0, 0, 0};
       emitW(mkFmt01(FV, 0, Rd, gF, sT, dT));
+      resetTrackers();
       return;
     }
     case Mahoraga::P_BR:
@@ -321,11 +643,13 @@ public:
       unsigned Rs2 = regNum(MI->getOperand(1).getReg());
       int64_t CC = MI->getOperand(2).getImm();
       emitCmp(Scratch0, Rs1, Rs2, CC);
+      flushPending();
       unsigned g[4] = {}, s[4] = {2, 0, 0, 0}, d[4] = {23 /*B0*/, 0, 0, 0};
       emitW(mkFmt01(Scratch0, 0, 0, g, s, d));
       emitWF(mkFmt10(0, 0, Scratch1, 1, 1, 0),
              Mahoraga::fixup_mahoraga_abs_lo32, getSymExpr(MI->getOperand(3)));
       emitW(mkFmt00(Scratch1, 0, 0, 3 /*B0*/, 2 /*RFR0*/, 30 /*JUMP*/, 0, 0, 0, 0));
+      resetTrackers();
       return;
     }
     case Mahoraga::P_CALL:
@@ -333,13 +657,19 @@ public:
              Mahoraga::fixup_mahoraga_call, getSymExpr(MI->getOperand(0)));
       return;
     case Mahoraga::P_CALL_REG:
+      flushPending();
       emitW(mkFmt00(regNum(MI->getOperand(0).getReg()), 0, 0, 0, 2, 31 /*CALL*/, 0, 0, 0, 0));
+      resetTrackers();
       return;
     case Mahoraga::P_RET:
+      flushPending();
       emitW(mkFmt00(1 /*ra*/, 0, 0, 0, 2, 30 /*JUMP*/, 0, 0, 0, 0));
+      resetTrackers();
       return;
     case Mahoraga::P_ATOMIC_SWAP_D:
     case Mahoraga::P_ATOMIC_ADD_D: {
+      flushPending();
+      resetTrackers();
       unsigned Rd = regNum(MI->getOperand(0).getReg());
       unsigned Addr = regNum(MI->getOperand(1).getReg());
       unsigned Val = regNum(MI->getOperand(2).getReg());
@@ -359,6 +689,7 @@ public:
         emitAluRR(Scratch0, Rd, Val, 5 /*ADD*/);
         NewReg = Scratch0;
       }
+      flushPending();
       unsigned sW[4] = {2, 2, 0, 0}, dW[4] = {20, 27 /*WDATA*/, 0, 0};
       unsigned sSC[4] = {0, 0, 0, 2}, dSC[4] = {0, 0, 0, 28 /*SC_D*/};
       emitW(mkFmt01(Addr, NewReg, 0, g, sW, dW));
@@ -371,6 +702,7 @@ public:
       const MCExpr *LE = MCSymbolRefExpr::create(Loop, OutContext);
       emitWF(mkFmt10(0, 0, Scratch1, 1, 1, 0), Mahoraga::fixup_mahoraga_abs_lo32, LE);
       emitW(mkFmt00(Scratch1, 0, 0, 3 /*B0*/, 2, 30 /*JUMP*/, 0, 0, 0, 0));
+      resetTrackers();
       return;
     }
     default:

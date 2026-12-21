@@ -9,9 +9,8 @@ declare void @use_buf(ptr)
 define i64 @vla_epilogue(i64 %n) {
 ; CHECK-LABEL: vla_epilogue:
 ; CHECK:       GCU0.TRIG_CALL
-; CHECK:       IMM(-32) -> t0
-; CHECK-NEXT:  s0 -> ALU0.A
-; CHECK-NEXT:  t0 -> ALU0.TRIG_ADD
+; CHECK:       s0 -> ALU0.A
+; CHECK:       IMM(-32) -> ALU0.TRIG_ADD
 ; CHECK-NEXT:  nop
 ; CHECK-NEXT:  ALU0.RES -> sp
 ; CHECK:       LSU0.RDATA -> s0

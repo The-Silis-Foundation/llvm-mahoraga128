@@ -5,7 +5,7 @@ declare i64 @callee10(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64)
 ; Ensure outgoing stack args for >8-argument calls never overwrite callee-saved
 ; registers (s3/s4) when frame-pointer=all is enabled.
 ; CHECK-LABEL: caller_with_fp:
-; CHECK: IMM(-{{[0-9]+}}) -> t0
+; CHECK: IMM(-{{[0-9]+}}) -> ALU0.TRIG_ADD
 ; CHECK: GCU0.TRIG_CALL
 define i64 @caller_with_fp(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) {
 entry:
