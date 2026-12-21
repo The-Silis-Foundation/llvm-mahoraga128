@@ -378,6 +378,34 @@ class MahoragaAsmPrinter : public AsmPrinter {
   }
 
   void emitAluRR(unsigned Rd, unsigned Rs1, unsigned Rs2, unsigned AluDst) {
+    if (EnablePacketizer) {
+      // Same-cycle 2-move FMT=01: BUS0(Rs2->ALU0.TRIG_*) + BUS1(Rs1->ALU0.A).
+      // Verified 1:1 in fu_alu_swar.vhd and mahoraga64_fast_sim.c (atomic vs IRQs!).
+      unsigned g[4] = {};
+      unsigned s[4] = {2 /*RFR0=Rs2*/, 2 /*RFR1=Rs1*/, 0, 0};
+      unsigned d[4] = {AluDst, 19 /*ALU0.A*/, 0, 0};
+      if (HasPrevFmt01) {
+        emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
+        HasPrevFmt01 = false;
+      }
+      uint64_t W = mkFmt01(Rs2, Rs1, 0, g, s, d);
+      uint64_t RdMask = regBit(Rs1) | regBit(Rs2);
+      HasPrevFmt01 = true;
+      HasOpenNop = false;
+      PrevWord = W;
+      PrevBusMask = 0x3u;
+      PrevR0 = Rs2; PrevR1 = Rs1; PrevW0 = 0;
+      PrevGprRdMask = RdMask; PrevGprWrMask = 0;
+      PrevWritesFuIn = true; PrevIsTrig = true;
+      PrevIsLsu = false; PrevIsAlu = true; PrevIsShf = false; PrevIsMul = false;
+      PrevReadsR0 = true; PrevReadsR1 = true; PrevWritesW0 = false;
+      emitNop();
+      emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=ALU0.RES*/ 4,
+                        /*D=RFW0*/ 1, /*IsAlu=*/true, false, false, false,
+                        false, false);
+      invalidateGprLatch(Rd);
+      return;
+    }
     emitAluA(Rs1);
     emitPackableFmt01(/*Bus=*/0, /*R0=*/Rs2, 0, 0, 0, /*S=RFR0*/ 2,
                       /*D=*/AluDst, /*IsAlu=*/true, false, false, false,
@@ -389,8 +417,26 @@ class MahoragaAsmPrinter : public AsmPrinter {
     invalidateGprLatch(Rd);
   }
 
-  // Direct FMT=00 IMM19 -> ALU0.TRIG_* (skips loading IMM into scratch t0).
+  // Direct FMT=00 IMM19 -> ALU0.TRIG_* with co-issued Rs -> ALU0.A (1 cycle, atomic).
   void emitAluRI(unsigned Rd, unsigned Rs, int64_t Imm19, unsigned AluDst) {
+    if (EnablePacketizer) {
+      if (HasPrevFmt01) {
+        emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
+        HasPrevFmt01 = false;
+      }
+      // BUS0: IMM19 -> ALU0.TRIG_* ; BUS1: RFR1(Rs) -> ALU0.A (dc=19)
+      emitW(mkFmt00(0, /*R1=*/Rs, 0,
+                    0, /*S0=IMM*/ 1, AluDst,
+                    0, /*S1=RFR1*/ 2, /*D1=ALU0.A*/ 19,
+                    static_cast<uint64_t>(Imm19)),
+            false, false, regBit(Rs), 0, true);
+      emitNop();
+      emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=ALU0.RES*/ 4,
+                        /*D=RFW0*/ 1, /*IsAlu=*/true, false, false, false,
+                        false, false);
+      invalidateGprLatch(Rd);
+      return;
+    }
     emitAluA(Rs);
     if (HasPrevFmt01) {
       emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
@@ -406,6 +452,34 @@ class MahoragaAsmPrinter : public AsmPrinter {
   }
 
   void emitShiftRR(unsigned Rd, unsigned Rs1, unsigned Rs2, unsigned ShfDst) {
+    if (EnablePacketizer) {
+      // Same-cycle 2-move FMT=01: BUS1(Rs1->SHIFT0.A) + BUS2(Rs2->SHIFT0.TRIG_*).
+      // Verified 1:1 in fu_shift_perm.vhd and mahoraga64_fast_sim.c (atomic vs IRQs!).
+      unsigned g[4] = {};
+      unsigned s[4] = {0, 2 /*RFR1=Rs1*/, 2 /*RFR0=Rs2*/, 0};
+      unsigned d[4] = {0, 20 /*SHIFT0.A*/, ShfDst, 0};
+      if (HasPrevFmt01) {
+        emitRawW(PrevWord, false, false, PrevGprRdMask, PrevGprWrMask, true);
+        HasPrevFmt01 = false;
+      }
+      uint64_t W = mkFmt01(Rs2, Rs1, 0, g, s, d);
+      uint64_t RdMask = regBit(Rs1) | regBit(Rs2);
+      HasPrevFmt01 = true;
+      HasOpenNop = false;
+      PrevWord = W;
+      PrevBusMask = 0x6u;
+      PrevR0 = Rs2; PrevR1 = Rs1; PrevW0 = 0;
+      PrevGprRdMask = RdMask; PrevGprWrMask = 0;
+      PrevWritesFuIn = true; PrevIsTrig = true;
+      PrevIsLsu = false; PrevIsAlu = false; PrevIsShf = true; PrevIsMul = false;
+      PrevReadsR0 = true; PrevReadsR1 = true; PrevWritesW0 = false;
+      emitNop();
+      emitPackableFmt01(/*Bus=*/1, 0, 0, Rd, 0, /*S=SHIFT0.RES*/ 5,
+                        /*D=RFW0*/ 1, false, /*IsShf=*/true, false, false,
+                        false, false);
+      invalidateGprLatch(Rd);
+      return;
+    }
     emitPackableFmt01(/*Bus=*/1, 0, /*R1=*/Rs1, 0, 0, /*S=RFR1*/ 2,
                       /*D=SHIFT0.A*/ 20, false, /*IsShf=*/true, false, false,
                       false, /*WritesFuIn=*/true);

@@ -2,8 +2,7 @@
 ; RUN: llc -mtriple=mahoraga64-unknown-linux-musl -mahoraga-enable-packetizer=false < %s | FileCheck %s --check-prefix=UNPACKED
 
 ; Verify:
-; 1. Packetizer explicitly reloads ALU0.A on every op (trap/IRQ-safe because
-;    ALU0.A is not saved/restored across traps or interrupts).
+; 1. Packetizer emits same-cycle OP_A + TRIG co-issue for ALU0 (atomic vs IRQs).
 ; 2. Packetizer uses LSU0's native Base+Offset AGU (eff = base + trig_off)
 ;    and fills the preceding ALU0 latency NOP in-place with IMM(Off) -> t0.
 ; 3. -mahoraga-enable-packetizer=false restores unpacked 1-move bundles.
@@ -12,10 +11,10 @@ declare void @ext_fn()
 
 define void @store_pair_same_base(ptr %p, i64 %a, i64 %b) {
 ; PACKED-LABEL: store_pair_same_base:
-; PACKED:       a0 -> ALU0.A
-; PACKED:       ALU0.TRIG_ADD
-; PACKED:       a0 -> ALU0.A
-; PACKED:       ALU0.TRIG_ADD
+; PACKED:       a3 -> ALU0.TRIG_ADD ; a0 -> DST19
+; PACKED:       ALU0.RES -> a3
+; PACKED:       a3 -> LSU0.ADDR ; a2 -> LSU0.WDATA
+; PACKED:       a2 -> ALU0.TRIG_ADD ; a0 -> DST19
 ;
 ; UNPACKED-LABEL: store_pair_same_base:
 ; UNPACKED:       a0 -> ALU0.A
@@ -32,8 +31,7 @@ entry:
 
 define void @prologue_packed_store() {
 ; PACKED-LABEL: prologue_packed_store:
-; PACKED:       sp -> ALU0.A
-; PACKED-NEXT:  IMM(-16) -> ALU0.TRIG_ADD
+; PACKED:       IMM(-16) -> ALU0.TRIG_ADD ; sp -> DST19
 ; PACKED-NEXT:  IMM({{[0-9]+}}) -> t0
 ; PACKED-NEXT:  ALU0.RES -> sp
 ; PACKED-NEXT:  sp -> LSU0.ADDR ; ra -> LSU0.WDATA
