@@ -33,6 +33,10 @@ static cl::opt<bool> EnablePacketizer(
     "mahoraga-enable-packetizer",
     cl::init(true),
     cl::desc("Enable Mahoraga multi-slot TTA move packetizer"));
+static cl::opt<unsigned> AluLatency(
+    "mahoraga-alu-latency",
+    cl::init(2),
+    cl::desc("ALU0 pipeline latency in cycles (1 or 2)"));
 
 namespace {
 class MahoragaAsmPrinter : public AsmPrinter {
@@ -399,7 +403,8 @@ class MahoragaAsmPrinter : public AsmPrinter {
       PrevWritesFuIn = true; PrevIsTrig = true;
       PrevIsLsu = false; PrevIsAlu = true; PrevIsShf = false; PrevIsMul = false;
       PrevReadsR0 = true; PrevReadsR1 = true; PrevWritesW0 = false;
-      emitNop();
+      if (AluLatency >= 2)
+        emitNop();
       emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=ALU0.RES*/ 4,
                         /*D=RFW0*/ 1, /*IsAlu=*/true, false, false, false,
                         false, false);
@@ -430,7 +435,8 @@ class MahoragaAsmPrinter : public AsmPrinter {
                     0, /*S1=RFR1*/ 2, /*D1=ALU0.A*/ 19,
                     static_cast<uint64_t>(Imm19)),
             false, false, regBit(Rs), 0, true);
-      emitNop();
+      if (AluLatency >= 2)
+        emitNop();
       emitPackableFmt01(/*Bus=*/0, 0, 0, Rd, 0, /*S=ALU0.RES*/ 4,
                         /*D=RFW0*/ 1, /*IsAlu=*/true, false, false, false,
                         false, false);
