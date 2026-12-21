@@ -6,7 +6,7 @@ declare i64 @callee10(i64, i64, i64, i64, i64, i64, i64, i64, i64, i64)
 ; registers (s3/s4) when frame-pointer=all is enabled.
 ; CHECK-LABEL: caller_with_fp:
 ; CHECK: IMM(-{{[0-9]+}}) -> t0
-; CHECK: callee10
+; CHECK: GCU0.TRIG_CALL
 define i64 @caller_with_fp(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e) {
 entry:
   %r1 = call i64 @callee10(i64 %a, i64 %b, i64 %c, i64 %d, i64 %e,
